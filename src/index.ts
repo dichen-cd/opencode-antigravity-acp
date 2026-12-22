@@ -97,7 +97,7 @@ export default Plugin.define({
 
       yield* Effect.addFinalizer(() => Effect.promise(() => bridge.disposeAll()))
 
-      const cacheStatus = yield* Effect.promise(() => bridge.loadCachedModels())
+      yield* Effect.promise(() => bridge.loadCachedModels())
 
       yield* ctx.provider.transform((editor) => {
         if (editor.get(ACP_PROVIDER_ID as any)) {
@@ -245,14 +245,6 @@ export default Plugin.define({
             return { modelCount: models.length }
           }).pipe(Effect.orDie),
       })
-
-      if (cacheStatus.stale) {
-        yield* Effect.forkScoped(
-          Effect.promise(() => bridge.refreshModelsInBackground()).pipe(
-            Effect.catch(() => Effect.void),
-          ),
-        )
-      }
 
       // Ensure Stop / Esc / failures / session deletion interrupt or dispose `agy acp` cleanly
       yield* Effect.forkScoped(

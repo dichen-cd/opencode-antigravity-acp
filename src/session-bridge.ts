@@ -221,7 +221,6 @@ const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const PREAMBLE_STORAGE_KEY_PREFIX = "antigravity-acp:preamble:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
 const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
-const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
 // OpenCode's placeholder title: absent, or exactly "New session - <ISO time>" / "Child session - <ISO time>".
 const DEFAULT_SESSION_TITLE_RE =
   /^(New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
@@ -309,12 +308,10 @@ function isGlobalBreakerError(message: string): boolean {
 }
 
 let sharedCatalog: readonly AcpDiscoveredModel[] | undefined
-let sharedCatalogUpdatedAt = 0
 let sharedDiscoveryPromise: Promise<readonly AcpDiscoveredModel[]> | undefined
 
 export function resetSharedCatalogForTests(): void {
   sharedCatalog = undefined
-  sharedCatalogUpdatedAt = 0
   sharedDiscoveryPromise = undefined
 }
 
@@ -554,10 +551,7 @@ export class SessionBridgeManager {
     if (sharedCatalog && sharedCatalog.length > 0) {
       const prevSig = catalogSignature(this.catalog)
       this.catalog = sharedCatalog
-      return {
-        stale: Date.now() - sharedCatalogUpdatedAt > MODEL_CATALOG_TTL_MS,
-        changed: prevSig !== catalogSignature(sharedCatalog),
-      }
+      return { stale: false, changed: prevSig !== catalogSignature(sharedCatalog) }
     }
 
     try {
@@ -566,18 +560,17 @@ export class SessionBridgeManager {
       )) as { readonly updatedAt?: unknown; readonly models?: unknown } | undefined
       if (raw && typeof raw === "object" && isValidCatalog(raw.models)) {
         const normalized = normalizeCatalog(raw.models)
-        const updatedAt = typeof raw.updatedAt === "number" ? raw.updatedAt : 0
         const prevSig = catalogSignature(this.catalog)
         sharedCatalog = normalized
-        sharedCatalogUpdatedAt = updatedAt
         this.catalog = normalized
-        return {
-          stale: Date.now() - updatedAt > MODEL_CATALOG_TTL_MS,
-          changed: prevSig !== catalogSignature(normalized),
-        }
+        return { stale: false, changed: prevSig !== catalogSignature(normalized) }
       }
     } catch {}
 
+    // No persisted catalog yet: keep the built-in FALLBACK_MODELS usable
+    // immediately without populating sharedCatalog. Startup no longer spawns
+    // background discovery; a real session/new refreshes the live catalog, and
+    // reloadModels (Models button / /agy-reload) forces a full discovery.
     return { stale: true, changed: false }
   }
 
@@ -599,12 +592,7 @@ export class SessionBridgeManager {
   async refreshModels(options?: {
     readonly force?: boolean
   }): Promise<{ readonly models: readonly AcpDiscoveredModel[]; readonly changed: boolean }> {
-    if (
-      !options?.force &&
-      sharedCatalog &&
-      sharedCatalog.length > 0 &&
-      Date.now() - sharedCatalogUpdatedAt <= MODEL_CATALOG_TTL_MS
-    ) {
+    if (!options?.force && sharedCatalog && sharedCatalog.length > 0) {
       const changed = catalogSignature(this.catalog) !== catalogSignature(sharedCatalog)
       this.catalog = sharedCatalog
       return { models: this.catalog, changed }
@@ -617,7 +605,6 @@ export class SessionBridgeManager {
         if (normalized.length > 0) {
           const updatedAt = Date.now()
           sharedCatalog = normalized
-          sharedCatalogUpdatedAt = updatedAt
           await this.persistCatalog(normalized, updatedAt)
         }
         return normalized
@@ -1684,7 +1671,6 @@ export class SessionBridgeManager {
             const updatedAt = Date.now()
             this.catalog = live
             sharedCatalog = live
-            sharedCatalogUpdatedAt = updatedAt
             void this.persistCatalog(live, updatedAt)
             if (!this.disposed) {
               this.onCatalogChanged?.()

@@ -669,6 +669,41 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
 
     await Promise.all([b1.disposeAll(), b2.disposeAll(), b3.disposeAll()])
   })
+
+  test("persisted catalog does not expire on TTL and stays non-stale across restarts", async () => {
+    resetSharedCatalogForTests()
+    const liveModels = [
+      {
+        id: "gemini-4-carbon",
+        name: "Gemini 4 Carbon",
+        family: "gemini-4-carbon",
+        defaultAcpModelId: "gemini-4-carbon",
+        variants: [{ id: "high", acpModelId: "gemini-4-carbon", thoughtLevel: "high" }],
+      },
+    ]
+    const ctx = makeMockCtx({
+      "antigravity-acp:model-catalog:v1": {
+        version: 1,
+        updatedAt: 1,
+        models: liveModels,
+      },
+    })
+    let discoverCalls = 0
+    const bridge = new SessionBridgeManager(ctx, "/tmp/w1", undefined, {
+      discoverModels: async () => {
+        discoverCalls++
+        return liveModels
+      },
+    })
+    const status = await bridge.loadCachedModels()
+    expect(status.stale).toBe(false)
+    expect(status.changed).toBe(true)
+    expect(bridge.getModels().map((m) => m.id)).toEqual(["gemini-4-carbon"])
+    const refreshed = await bridge.refreshModels({ force: false })
+    expect(refreshed.models.map((m) => m.id)).toEqual(["gemini-4-carbon"])
+    expect(discoverCalls).toBe(0)
+    await bridge.disposeAll()
+  })
 })
 
 describe("Model catalog & family visibility", () => {
