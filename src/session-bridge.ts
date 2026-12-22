@@ -168,6 +168,8 @@ interface BridgeSession {
   lastModeApplied?: AcpMode
   lastError: string | null
   lastTitleSent?: string
+  /** Local fallback title set by the `title` hook; replaceable once `agy acp` sends a real title. */
+  localFallbackTitle?: string
   /** A title lookup/update is running: later suggestions are dropped so they cannot race it. */
   titleUpdating?: boolean
   contextSnapshot?: SessionContextSnapshot
@@ -223,8 +225,25 @@ const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
 const DEFAULT_SESSION_TITLE_RE =
   /^(New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 
+// Legacy broken fallback title emitted before unwrapping OpenCode's title prompt envelope.
+const LEGACY_BROKEN_TITLE_RE =
+  /^Here is the (?:first message of the conversation:\s*<message>|conversation so far:\s*<conversation>)/i
+
 function isDefaultSessionTitle(title: unknown): boolean {
-  return title === undefined || (typeof title === "string" && DEFAULT_SESSION_TITLE_RE.test(title))
+  return (
+    title === undefined ||
+    title === null ||
+    (typeof title === "string" && DEFAULT_SESSION_TITLE_RE.test(title))
+  )
+}
+
+function isReplaceableSessionTitle(s: BridgeSession, title: unknown): boolean {
+  if (isDefaultSessionTitle(title)) return true
+  if (typeof title !== "string") return false
+  if (s.localFallbackTitle !== undefined && title === s.localFallbackTitle) return true
+  if (s.lastTitleSent !== undefined && title === s.lastTitleSent) return true
+  if (LEGACY_BROKEN_TITLE_RE.test(title)) return true
+  return false
 }
 
 // `session/resume` may fall back to `session/new` only when the stored session itself is the problem: unknown
@@ -621,6 +640,11 @@ export class SessionBridgeManager {
 
   hasSession(sessionID: string): boolean {
     return this.sessions.has(sessionID)
+  }
+
+  recordFallbackTitle(sessionID: string, title: string): void {
+    const s = this.getOrCreateSession(sessionID)
+    s.localFallbackTitle = title
   }
 
   /**
@@ -2159,19 +2183,21 @@ export class SessionBridgeManager {
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
       const title = update.title.trim()
       if (s.lastTitleSent !== title && !s.titleUpdating) {
-        // Only replace OpenCode's placeholder title, never one the user set, and remember the
-        // suggestion only once the update succeeded so a failed update can be retried.
+        // Replace only OpenCode's placeholder title, our own local fallback title, a legacy
+        // broken fallback title, or an earlier ACP title — never a title the user set.
+        // Remember the suggestion only once the update succeeded so a failed update can be retried.
         s.titleUpdating = true
         Effect.runFork(
           Effect.suspend(() => this.ctx.session.get({ sessionID: s.sessionID as any })).pipe(
             Effect.flatMap((info) => {
-              if (!info || typeof info !== "object" || !isDefaultSessionTitle((info as any).title)) {
+              if (!info || typeof info !== "object" || !isReplaceableSessionTitle(s, (info as any).title)) {
                 return Effect.void
               }
               return this.ctx.session.update({ sessionID: s.sessionID as any, title }).pipe(
                 Effect.tap(() =>
                   Effect.sync(() => {
                     s.lastTitleSent = title
+                    s.localFallbackTitle = undefined
                   }),
                 ),
               )

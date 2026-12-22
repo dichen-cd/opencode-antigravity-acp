@@ -42,16 +42,41 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
   }))
 }
 
-function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
+function unwrapTitlePromptText(raw: string): string {
+  const trimmed = raw.trim()
+
+  // OpenCode's initial title prompt wraps the first user message:
+  // "Here is the first message of the conversation:\n\n<message>\n...\n</message>\n\nReply with only the title."
+  const firstMsgMatch = trimmed.match(
+    /^Here is the first message of the conversation:\s*<message>([\s\S]*)<\/message>\s*(?:Current title:[\s\S]*|Reply with only[\s\S]*)?$/i,
+  )
+  if (firstMsgMatch) {
+    return firstMsgMatch[1].trim()
+  }
+
+  // OpenCode's re-title prompt wraps the conversation:
+  // "Here is the conversation so far:\n\n<conversation>\nOriginal request:\n...\n\nRecent conversation:\n...\n</conversation>\n\n..."
+  const convMatch = trimmed.match(
+    /^Here is the conversation so far:\s*<conversation>([\s\S]*)<\/conversation>\s*(?:Current title:[\s\S]*|Reply with only[\s\S]*)?$/i,
+  )
+  if (convMatch) {
+    const inner = convMatch[1].trim()
+    const origMatch = inner.match(/^Original request:\s*([\s\S]*?)(?:\r?\n\s*\r?\nRecent conversation:|$)/i)
+    return (origMatch ? origMatch[1] : inner).trim()
+  }
+
+  return trimmed
+}
+
+export function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
   let hasNonTextUserPart = false
   for (const msg of messages) {
     if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
-    const text = msg.content
+    const raw = msg.content
       .filter((p: any) => p?.type === "text" && typeof p.text === "string")
       .map((p: any) => p.text)
       .join(" ")
-      .replace(/\s+/g, " ")
-      .trim()
+    const text = unwrapTitlePromptText(raw).replace(/\s+/g, " ").trim()
     if (text) return text.length > 60 ? `${text.slice(0, 57)}...` : text
     if (msg.content.some((p: any) => p?.type !== "text")) hasNonTextUserPart = true
   }
@@ -176,7 +201,12 @@ export default Plugin.define({
           Effect.sync(() => {
             if (input.result) return
             const derived = summarizeTitleFromMessages(input.messages as any[])
-            if (derived) input.result = derived
+            if (derived) {
+              input.result = derived
+              if (typeof input.sessionID === "string" && input.sessionID.length > 0) {
+                bridge.recordFallbackTitle(input.sessionID, derived)
+              }
+            }
           }),
         { providerID: ACP_PROVIDER_ID as any },
       )

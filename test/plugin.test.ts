@@ -3316,6 +3316,84 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
     })
   })
 
+  test("title: unwraps OpenCode's <message> and <conversation> title prompt wrappers", async () => {
+    await withPluginHooks(async (regs) => {
+      const scoped = regs.find((r) => r.name === "title" && r.opts?.providerID === ACP_PROVIDER_ID)!
+
+      const wrappedFirst: any = {
+        sessionID: "ses-wrap-1",
+        model: { providerID: ACP_PROVIDER_ID },
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "Here is the first message of the conversation:\n\n<message>\nFix the OpenCode session title update bug\n</message>\n\nReply with only the title.",
+              },
+            ],
+          },
+        ],
+      }
+      await Effect.runPromise(scoped.fn(wrappedFirst))
+      expect(wrappedFirst.result).toBe("Fix the OpenCode session title update bug")
+
+      const nestedClosingTag: any = {
+        sessionID: "ses-wrap-2",
+        model: { providerID: ACP_PROVIDER_ID },
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "Here is the first message of the conversation:\n\n<message>\nParse </message> safely\n</message>\n\nReply with only the title.",
+              },
+            ],
+          },
+        ],
+      }
+      await Effect.runPromise(scoped.fn(nestedClosingTag))
+      expect(nestedClosingTag.result).toBe("Parse </message> safely")
+
+      const emptyWrapped: any = {
+        sessionID: "ses-wrap-3",
+        model: { providerID: ACP_PROVIDER_ID },
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "Here is the first message of the conversation:\n\n<message>\n   \n</message>\n\nReply with only the title.",
+              },
+            ],
+          },
+        ],
+      }
+      await Effect.runPromise(scoped.fn(emptyWrapped))
+      expect(emptyWrapped.result).toBeUndefined()
+
+      const wrappedConversation: any = {
+        sessionID: "ses-wrap-4",
+        model: { providerID: ACP_PROVIDER_ID },
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "Here is the conversation so far:\n\n<conversation>\nOriginal request:\nInvestigate Notion MCP timeout\n\nRecent conversation:\nAssistant: Checking logs.\n</conversation>\n\nCurrent title: Old\nReply with only a different title.",
+              },
+            ],
+          },
+        ],
+      }
+      await Effect.runPromise(scoped.fn(wrappedConversation))
+      expect(wrappedConversation.result).toBe("Investigate Notion MCP timeout")
+    })
+  })
+
   test("title: an image- or file-only first user message gets a local 'Attachment' title", async () => {
     await withPluginHooks(async (regs) => {
       const scoped = regs.find((r) => r.name === "title" && r.opts?.providerID === ACP_PROVIDER_ID)!
@@ -3421,6 +3499,8 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
       for (const [current, expected] of [
         [DEFAULT_TITLE, ["Agy Title"]],
         [undefined, ["Agy Title"]],
+        [null as any, ["Agy Title"]],
+        ["Here is the first message of the conversation: <message> ...", ["Agy Title"]],
         ["My renamed session", []],
         [`  ${DEFAULT_TITLE}`, []],
       ] as const) {
@@ -3430,6 +3510,47 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
         expect(applied).toEqual([...expected])
         await bridge.disposeAll()
       }
+    })
+
+    test("replaces our own local fallback title and refines earlier ACP titles, unless user renamed", async () => {
+      let currentTitle: string | undefined = "Local fallback title"
+      const { bridge, applied, runTurn, settled } = makeTitleBridge({
+        currentTitle: () => currentTitle,
+        updates: ["Agy Title v1", "Agy Title v2", "Agy Title v3"],
+        updateImpl: (title) =>
+          Effect.sync(() => {
+            currentTitle = title
+          }),
+      })
+
+      bridge.recordFallbackTitle("ses-title-fb", "Local fallback title")
+      await runTurn("ses-title-fb")
+      await settled("ses-title-fb")
+      expect(applied).toEqual(["Agy Title v1"])
+
+      // ACP can refine its own previously applied title.
+      await runTurn("ses-title-fb")
+      await settled("ses-title-fb")
+      expect(applied).toEqual(["Agy Title v1", "Agy Title v2"])
+
+      // Once the user manually renames the session, further ACP updates are ignored.
+      currentTitle = "User Custom Title"
+      await runTurn("ses-title-fb")
+      await settled("ses-title-fb")
+      expect(applied).toEqual(["Agy Title v1", "Agy Title v2"])
+      await bridge.disposeAll()
+    })
+
+    test("does not overwrite if user renamed away from local fallback title before ACP title arrived", async () => {
+      const { bridge, applied, runTurn, settled } = makeTitleBridge({
+        currentTitle: () => "User Renamed Early",
+        updates: ["Agy Title"],
+      })
+      bridge.recordFallbackTitle("ses-title-early-rename", "Local fallback title")
+      await runTurn("ses-title-early-rename")
+      await settled("ses-title-early-rename")
+      expect(applied).toEqual([])
+      await bridge.disposeAll()
     })
 
     test("a failed title update is retried by the next identical suggestion", async () => {
