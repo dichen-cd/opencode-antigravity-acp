@@ -54,6 +54,144 @@ const OPENCODE_QUESTION_TOOL = "question"
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
+export const PLAN_MODE_HINT =
+  "[OpenCode Plan Mode] OpenCode is currently in Plan mode. Do not modify workspace files or run mutating commands; only research, discuss, and plan until the user switches back to Build mode."
+
+export const BUILD_MODE_HINT =
+  "[OpenCode Build Mode] OpenCode switched back to Build mode. Editing workspace files and running commands are now allowed."
+
+const READ_ONLY_PERMISSION_KINDS = new Set(["read", "search", "fetch"])
+const READ_ONLY_PERMISSION_TOOLS = new Set([
+  "read_file",
+  "view_file",
+  "grep_search",
+  "search",
+  "find_by_name",
+  "list_dir",
+  "read_url_content",
+  "search_web",
+  "read",
+  "grep",
+  "glob",
+  "list",
+  "webfetch",
+  "websearch",
+])
+
+/**
+ * Conservative read-only check for ACP permission requests in Plan mode (2A).
+ * Any mutating or unrecognized tool/kind returns `false` and is hard-denied.
+ */
+export function isReadOnlyAcpPermission(
+  toolCall?: AcpPermissionRequestParams["toolCall"],
+): boolean {
+  const kind = toolCall?.kind?.trim().toLowerCase()
+  const name = toolCall?.name?.trim().toLowerCase()
+  if (
+    kind &&
+    (kind === "edit" ||
+      kind === "write" ||
+      kind === "execute" ||
+      kind === "delete" ||
+      kind === "move")
+  ) {
+    return false
+  }
+  if (
+    name &&
+    (name.includes("write") ||
+      name.includes("edit") ||
+      name.includes("replace") ||
+      name.includes("delete") ||
+      name.includes("remove") ||
+      name.includes("run_command") ||
+      name === "execute" ||
+      name === "bash" ||
+      name === "shell")
+  ) {
+    return false
+  }
+  if (kind && READ_ONLY_PERMISSION_KINDS.has(kind)) return true
+  if (name && READ_ONLY_PERMISSION_TOOLS.has(name)) return true
+  return false
+}
+
+/**
+ * Maps an ACP permission tool call to OpenCode's standard permission action names
+ * so OpenCode's agent rules (`edit`, `bash`, `read`, `grep`, `glob`, `list`, `webfetch`)
+ * actually match instead of falling through on unknown `antigravity.*` action names.
+ */
+export function mapAcpPermissionAction(
+  toolCall?: AcpPermissionRequestParams["toolCall"],
+): string {
+  const kind = toolCall?.kind?.trim().toLowerCase()
+  const name = toolCall?.name?.trim().toLowerCase() ?? ""
+  if (
+    kind === "edit" ||
+    kind === "write" ||
+    kind === "delete" ||
+    kind === "move" ||
+    name === "write_file" ||
+    name === "write_to_file" ||
+    name === "edit_file" ||
+    name === "replace_file_content" ||
+    name === "multi_replace_file_content"
+  ) {
+    return "edit"
+  }
+  if (
+    kind === "execute" ||
+    name === "run_command" ||
+    name === "execute" ||
+    name === "bash" ||
+    name === "shell"
+  ) {
+    return "bash"
+  }
+  if (name === "find_by_name" || name === "glob") return "glob"
+  if (name === "list_dir" || name === "list") return "list"
+  if (kind === "read" || name === "read_file" || name === "view_file") return "read"
+  if (kind === "search" || name === "grep_search" || name === "search") return "grep"
+  if (kind === "fetch" || name === "read_url_content" || name === "search_web") return "webfetch"
+  return `antigravity.${kind || name || "unknown"}`
+}
+
+function extractPermissionResources(
+  toolCall: AcpPermissionRequestParams["toolCall"],
+  fallbackTitle: string,
+): string[] {
+  const resources: string[] = []
+  if (Array.isArray(toolCall?.locations)) {
+    for (const loc of toolCall.locations) {
+      if (loc?.path) resources.push(loc.path)
+    }
+  }
+  if (resources.length === 0 && toolCall?.rawInput && typeof toolCall.rawInput === "object") {
+    const raw = toolCall.rawInput as Record<string, unknown>
+    for (const key of [
+      "Path",
+      "TargetFile",
+      "AbsolutePath",
+      "filePath",
+      "path",
+      "CommandLine",
+      "command",
+      "DirectoryPath",
+      "SearchPath",
+      "Url",
+      "url",
+    ]) {
+      const val = raw[key]
+      if (typeof val === "string" && val.trim()) {
+        resources.push(val.trim())
+        break
+      }
+    }
+  }
+  if (resources.length === 0) resources.push(fallbackTitle)
+  return resources
+}
+
 /**
  * Computes the effective ACP mode for a turn: OpenCode's `plan` agent always
  * overrides the session's configured approval mode to `"plan"`, while switching
@@ -183,6 +321,8 @@ interface BridgeSession {
   lastModeApplied?: AcpMode
   /** OpenCode agent reported on the latest turn (`x-opencode-agent`, e.g. "plan" or "build"). */
   activeAgent?: string
+  /** Tracks Plan/Build prompt transition hints emitted in the current ACP session. */
+  lastHintedMode?: "plan" | "build"
   lastError: string | null
   lastTitleSent?: string
   /** Local fallback title set by the `title` hook; replaceable once `agy acp` sends a real title. */
@@ -1124,6 +1264,7 @@ export class SessionBridgeManager {
         s.lastModelId = undefined
         s.lastModeApplied = undefined
         s.activeAgent = undefined
+        s.lastHintedMode = undefined
         s.lastTitleSent = undefined
         s.titleUpdating = undefined
         s.lastError = null
@@ -1258,6 +1399,7 @@ export class SessionBridgeManager {
         s.lastModelId = undefined
         s.lastModeApplied = undefined
         s.activeAgent = undefined
+        s.lastHintedMode = undefined
         s.lastTitleSent = undefined
         s.titleUpdating = undefined
         s.lastError = null
@@ -1592,6 +1734,7 @@ export class SessionBridgeManager {
             s.acpToolsSignature = acpToolsSignatureFor(s)
             s.lastModelId = undefined
             s.lastModeApplied = undefined
+            s.lastHintedMode = undefined
             s.lastError = null
             const initialMode = effectiveAcpMode(s.mode, this.resolveAgentForSession(s))
             if (initialMode !== "default") {
@@ -1893,6 +2036,7 @@ export class SessionBridgeManager {
     s.acpToolsSignature = undefined
     s.lastModelId = undefined
     s.lastModeApplied = undefined
+    s.lastHintedMode = undefined
     s.settlingPrompt = undefined
     s.pendingFreshHandoff = undefined
     if (s.activeTurn) {
@@ -1956,6 +2100,12 @@ export class SessionBridgeManager {
 
     const agent = this.resolveAgentForSession(s)
     const activeMode = effectiveAcpMode(s.mode, agent)
+    if (activeMode === "plan" && !isReadOnlyAcpPermission(params.toolCall)) {
+      // Option 2A: hard-deny any non-read-only permission request in Plan mode.
+      return denyOpt
+        ? { outcome: "selected", optionId: denyOpt.optionId }
+        : { outcome: "cancelled" }
+    }
     if (activeMode === "auto") {
       return allowOpt
         ? { outcome: "selected", optionId: allowOpt.optionId }
@@ -1963,20 +2113,15 @@ export class SessionBridgeManager {
     }
 
     const title = String(params.toolCall?.title ?? toolName)
-    const resources: string[] = []
-    if (Array.isArray(params.toolCall?.locations)) {
-      for (const loc of params.toolCall.locations) {
-        if (loc?.path) resources.push(loc.path)
-      }
-    }
-    if (resources.length === 0) resources.push(title)
+    const resources = extractPermissionResources(params.toolCall, title)
+    const action = mapAcpPermissionAction(params.toolCall)
 
     try {
       await Effect.runPromise(
         this.ctx.permission.assert({
           sessionID: s.sessionID as any,
           agent: agent as any,
-          action: `antigravity.${params.toolCall?.kind ?? toolName}`,
+          action,
           resources,
           metadata: {
             tool: toolName,
@@ -3106,6 +3251,25 @@ export class SessionBridgeManager {
             const preamble = bridge.readPreamble(s.sessionID, s.cwd)
             if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
           }
+          const prevHintedMode = s.lastHintedMode
+          let updatedHintedMode = false
+          if (reqKind === "primary") {
+            const isPlan = targetMode === "plan"
+            const hasExplicitPlanSlash = promptBlocks.some(
+              (b) => b.type === "text" && /^\s*\/plan\b/i.test(b.text),
+            )
+            if (isPlan) {
+              if (!hasExplicitPlanSlash && s.lastHintedMode !== "plan") {
+                promptBlocks.unshift({ type: "text", text: PLAN_MODE_HINT })
+              }
+              s.lastHintedMode = "plan"
+              updatedHintedMode = true
+            } else if (s.lastHintedMode === "plan") {
+              promptBlocks.unshift({ type: "text", text: BUILD_MODE_HINT })
+              s.lastHintedMode = "build"
+              updatedHintedMode = true
+            }
+          }
           const pending = proc.prompt(acpSessionId, promptBlocks)
           // Track the in-flight prompt so a follow-up turn waits for a
           // cancelled prompt to settle server-side before sending a new one
@@ -3158,6 +3322,9 @@ export class SessionBridgeManager {
                 // The first prompt never settled on a live session: re-arm so
                 // the retry still carries the preamble.
                 s.pendingPreambleSessionId = consumedPreambleSessionId
+              }
+              if (updatedHintedMode && s.acpSessionId === acpSessionId) {
+                s.lastHintedMode = prevHintedMode
               }
               turn.promptSettled = true
               const error = err instanceof Error ? err : new Error(String(err))

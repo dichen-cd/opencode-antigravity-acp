@@ -18,8 +18,12 @@ import {
 import { normalizeMcpInputSchema } from "../src/mcp-relay.js"
 import { isRe2SafePattern, translateEcmaUnicodeToRe2 } from "../src/mcp-schema.js"
 import {
+  BUILD_MODE_HINT,
+  PLAN_MODE_HINT,
   SessionBridgeManager,
   effectiveAcpMode,
+  isReadOnlyAcpPermission,
+  mapAcpPermissionAction,
   sanitizeMcpToolName,
 } from "../src/session-bridge.js"
 
@@ -393,12 +397,37 @@ describe("OpenCode Plan/Build mode synchronization", () => {
     expect(effectiveAcpMode("default", undefined)).toBe("default")
   })
 
-  test("syncs proc.setMode across Build <-> Plan switches and delegates Plan permissions to OpenCode (2B)", async () => {
+  test("isReadOnlyAcpPermission and mapAcpPermissionAction classify tools conservatively", () => {
+    expect(isReadOnlyAcpPermission({ toolCallId: "1", name: "read_file", kind: "read" })).toBe(true)
+    expect(isReadOnlyAcpPermission({ toolCallId: "2", name: "grep_search", kind: "search" })).toBe(true)
+    expect(isReadOnlyAcpPermission({ toolCallId: "3", name: "search_web", kind: "fetch" })).toBe(true)
+    expect(isReadOnlyAcpPermission({ toolCallId: "4", name: "write_file", kind: "edit" })).toBe(false)
+    expect(isReadOnlyAcpPermission({ toolCallId: "5", name: "edit_file", kind: "edit" })).toBe(false)
+    expect(isReadOnlyAcpPermission({ toolCallId: "6", name: "run_command", kind: "execute" })).toBe(false)
+    expect(isReadOnlyAcpPermission({ toolCallId: "7", name: "mystery_tool" })).toBe(false)
+
+    expect(mapAcpPermissionAction({ toolCallId: "1", name: "write_file", kind: "edit" })).toBe("edit")
+    expect(mapAcpPermissionAction({ toolCallId: "2", name: "run_command", kind: "execute" })).toBe("bash")
+    expect(mapAcpPermissionAction({ toolCallId: "3", name: "read_file", kind: "read" })).toBe("read")
+    expect(mapAcpPermissionAction({ toolCallId: "4", name: "find_by_name", kind: "search" })).toBe("glob")
+    expect(mapAcpPermissionAction({ toolCallId: "5", name: "list_dir", kind: "read" })).toBe("list")
+    expect(mapAcpPermissionAction({ toolCallId: "6", name: "grep_search", kind: "search" })).toBe("grep")
+    expect(mapAcpPermissionAction({ toolCallId: "7", name: "search_web", kind: "fetch" })).toBe("webfetch")
+  })
+
+  test("emits Plan/Build transition hints, hard-denies non-read-only in Plan (2A), and maps actions/resources in Ask mode", async () => {
     const modeCalls: string[] = []
-    const permAssertions: Array<{ agent: string; action: string }> = []
-    let denyPermissions = false
+    const promptCalls: any[][] = []
+    const permAssertions: Array<{ agent: string; action: string; resources: string[] }> = []
     let permissionHandler: AcpProcessOptions["onPermissionRequest"]
     let updateHandler: AcpProcessOptions["onUpdate"]
+    let nextToolCall: any = {
+      toolCallId: "tc-1",
+      name: "write_file",
+      kind: "edit",
+      title: "Write file",
+      rawInput: { Path: "/repo/foo.ts", Content: "hi" },
+    }
     let permissionOutcome: any
 
     const fakeProc = {
@@ -425,11 +454,12 @@ describe("OpenCode Plan/Build mode synchronization", () => {
       async setConfigOption() {
         return {}
       },
-      async prompt(sid: string) {
-        if (permissionHandler) {
+      async prompt(sid: string, blocks: any[]) {
+        promptCalls.push(blocks)
+        if (permissionHandler && nextToolCall) {
           permissionOutcome = await permissionHandler({
             sessionId: sid,
-            toolCall: { toolCallId: "tc-1", name: "edit_file", kind: "edit", title: "Edit file" },
+            toolCall: nextToolCall,
             options: [
               { optionId: "allow_once", kind: "allow_once" },
               { optionId: "reject_once", kind: "reject_once" },
@@ -467,8 +497,11 @@ describe("OpenCode Plan/Build mode synchronization", () => {
       permission: {
         assert: (req: any) =>
           Effect.tryPromise(async () => {
-            permAssertions.push({ agent: req.agent, action: req.action })
-            if (denyPermissions) throw new Error("Denied by OpenCode plan policy")
+            permAssertions.push({
+              agent: req.agent,
+              action: req.action,
+              resources: req.resources,
+            })
           }),
       },
     } as any
@@ -488,57 +521,92 @@ describe("OpenCode Plan/Build mode synchronization", () => {
 
     try {
       const lm = bridge.createLanguageModel("gemini-3-flash")
-      const userPrompt = [{ role: "user", content: [{ type: "text", text: "hi" }] }] as any
+      const userPrompt = (text: string) => [{ role: "user", content: [{ type: "text", text }] }] as any
 
-      // Turn 1: Build mode (default s.mode === "auto") -> auto-approves without calling ctx.permission.assert
+      // Turn 1: Build mode (default auto) -> NO mode hint injected; auto-approves
       await drain(
         (await lm.doStream({
-          prompt: userPrompt,
+          prompt: userPrompt("start"),
           headers: { "x-opencode-session-id": "ses-plan", "x-opencode-agent": "build" },
         } as any)).stream,
       )
       expect(modeCalls).toEqual(["auto"])
+      expect(promptCalls[0].map((b) => b.text)).toEqual(["start"])
       expect(permAssertions.length).toBe(0)
       expect(permissionOutcome).toEqual({ outcome: "selected", optionId: "allow_once" })
 
-      // Turn 2: Switch to OpenCode Plan mode -> syncs proc.setMode("plan") and delegates permission to OpenCode (2B)
-      denyPermissions = true
+      // Turn 2: Switch to Plan mode -> syncs setMode("plan"), prepends PLAN_MODE_HINT, hard-denies write_file (2A)
       await drain(
         (await lm.doStream({
-          prompt: userPrompt,
+          prompt: userPrompt("let us plan"),
           headers: { "x-opencode-session-id": "ses-plan", "x-opencode-agent": "plan" },
         } as any)).stream,
       )
       expect(modeCalls).toEqual(["auto", "plan"])
-      expect(permAssertions).toEqual([{ agent: "plan", action: "antigravity.edit" }])
+      expect(promptCalls[1].map((b) => b.text)).toEqual([PLAN_MODE_HINT, "let us plan"])
+      expect(permAssertions.length).toBe(0)
       expect(permissionOutcome).toEqual({ outcome: "selected", optionId: "reject_once" })
 
-      // Turn 3: Switch back to OpenCode Build mode -> restores proc.setMode("auto") and auto-approves again
+      // Turn 3: Consecutive Plan turn -> does NOT repeat PLAN_MODE_HINT; read_file passes through to OpenCode permission
+      nextToolCall = {
+        toolCallId: "tc-2",
+        name: "read_file",
+        kind: "read",
+        title: "Read file",
+        rawInput: { Path: "/repo/README.md" },
+      }
       await drain(
         (await lm.doStream({
-          prompt: userPrompt,
+          prompt: userPrompt("check readme"),
+          headers: { "x-opencode-session-id": "ses-plan", "x-opencode-agent": "plan" },
+        } as any)).stream,
+      )
+      expect(promptCalls[2].map((b) => b.text)).toEqual(["check readme"])
+      expect(permAssertions).toEqual([
+        { agent: "plan", action: "read", resources: ["/repo/README.md"] },
+      ])
+      expect(permissionOutcome).toEqual({ outcome: "selected", optionId: "allow_once" })
+
+      // Turn 4: Switch back to Build mode -> restores setMode("auto"), prepends BUILD_MODE_HINT
+      nextToolCall = {
+        toolCallId: "tc-3",
+        name: "write_file",
+        kind: "edit",
+        title: "Write file",
+        rawInput: { Path: "/repo/foo.ts" },
+      }
+      await drain(
+        (await lm.doStream({
+          prompt: userPrompt("implement now"),
           headers: { "x-opencode-session-id": "ses-plan", "x-opencode-agent": "build" },
         } as any)).stream,
       )
       expect(modeCalls).toEqual(["auto", "plan", "auto"])
-      expect(permAssertions.length).toBe(1)
+      expect(promptCalls[3].map((b) => b.text)).toEqual([BUILD_MODE_HINT, "implement now"])
       expect(permissionOutcome).toEqual({ outcome: "selected", optionId: "allow_once" })
 
-      // Turn 4: Configure ACP popover to "default" (Ask), switch Plan -> Build -> must restore "default" explicitly
+      // Turn 5: Default (Ask) mode in Build -> maps write_file to OpenCode action "edit" with real Path resource
       await bridge.setMode("ses-plan", "default")
       await drain(
         (await lm.doStream({
-          prompt: userPrompt,
-          headers: { "x-opencode-session-id": "ses-plan", "x-opencode-agent": "plan" },
-        } as any)).stream,
-      )
-      await drain(
-        (await lm.doStream({
-          prompt: userPrompt,
+          prompt: userPrompt("edit with ask"),
           headers: { "x-opencode-session-id": "ses-plan", "x-opencode-agent": "build" },
         } as any)).stream,
       )
-      expect(modeCalls).toEqual(["auto", "plan", "auto", "default", "plan", "default"])
+      expect(permAssertions.at(-1)).toEqual({
+        agent: "build",
+        action: "edit",
+        resources: ["/repo/foo.ts"],
+      })
+
+      // Turn 6: Explicit /plan slash command skips redundant PLAN_MODE_HINT
+      await drain(
+        (await lm.doStream({
+          prompt: userPrompt("/plan design next step"),
+          headers: { "x-opencode-session-id": "ses-plan", "x-opencode-agent": "plan" },
+        } as any)).stream,
+      )
+      expect(promptCalls[5].map((b) => b.text)).toEqual(["/plan design next step"])
     } finally {
       await bridge.disposeAll()
     }

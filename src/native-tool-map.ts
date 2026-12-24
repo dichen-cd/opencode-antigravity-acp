@@ -35,10 +35,10 @@ const toolMappings: readonly ToolMapping[] = [
     },
   },
   {
-    names: ["write_to_file"], kind: "edit", kindRequiresField: "content", toolName: "write",
+    names: ["write_file", "write_to_file"], kind: "edit", kindRequiresField: "content", toolName: "write",
     fields: {
-      content: { aliases: ["CodeContent", "content"], required: true },
-      filePath: { aliases: ["TargetFile", "path"], required: true },
+      content: { aliases: ["CodeContent", "Content", "content"], required: true },
+      filePath: { aliases: ["TargetFile", "Path", "path"], required: true },
     },
   },
   {
