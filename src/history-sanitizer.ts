@@ -3,13 +3,28 @@ import type {
   LanguageModelV3ToolResultOutput,
 } from "@ai-sdk/provider"
 import type { AcpContentBlock } from "./acp-client.js"
+import {
+  MAX_PROMPT_IMAGE_BYTES,
+  decodedBase64ByteLength,
+  decodeTextAttachment,
+  isMultimodalMediaMimeType,
+  isTextMimeType,
+  normalizeMimeType,
+  stageMediaAttachment,
+} from "./attachments.js"
+
+export interface PromptAttachmentOptions {
+  readonly sessionID?: string
+  readonly attachmentRootDir?: string
+  readonly maxImageBytes?: number
+}
 
 export const ACP_PROVIDER_ID = "antigravity-acp"
 
 export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
 
 export const API_ERROR_ABORT_PATTERN =
-  /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
+  /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|Third-party quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED|VALIDATION_REQUIRED|Verification Required|\(#3501\)/i
 
 /**
  * Narrower pattern for streamed `agent_message_chunk` text: matches only `agy`'s
@@ -384,6 +399,82 @@ function isInlineBase64(data: string): boolean {
   return /^[A-Za-z0-9+/]*={0,2}$/.test(data)
 }
 
+function appendUserPromptParts(
+  blocks: AcpContentBlock[],
+  content: readonly any[],
+  opts?: PromptAttachmentOptions,
+): void {
+  const maxImageBytes = opts?.maxImageBytes ?? MAX_PROMPT_IMAGE_BYTES
+  let usedImageBytes = 0
+
+  for (const part of content) {
+    if (part.type === "text") {
+      if (part.text.length > 0) {
+        blocks.push({ type: "text", text: part.text })
+      }
+      continue
+    }
+    if (part.type !== "file") continue
+
+    const mime = normalizeMimeType(part.mediaType)
+    const name = part.filename ?? "file"
+
+    if (mime.startsWith("image/")) {
+      const b64 = fileDataToBase64(part.data)
+      if (b64) {
+        const bytes = decodedBase64ByteLength(b64)
+        if (usedImageBytes + bytes <= maxImageBytes) {
+          usedImageBytes += bytes
+          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
+        } else {
+          const mb = (bytes / (1024 * 1024)).toFixed(1)
+          const capMb = Math.round(maxImageBytes / (1024 * 1024))
+          blocks.push({
+            type: "text",
+            text: `[Attached image omitted: ${name} (${part.mediaType}, ${mb} MiB exceeds ${capMb} MiB prompt image budget)]`,
+          })
+        }
+        continue
+      }
+    }
+
+    if (isTextMimeType(mime)) {
+      const decoded = decodeTextAttachment(part.data, fileDataToBase64)
+      if (decoded !== undefined) {
+        blocks.push({
+          type: "text",
+          text: `[Attached file: ${name} (${part.mediaType})]\n${decoded}\n[End of attached file]`,
+        })
+        continue
+      }
+    }
+
+    if (isMultimodalMediaMimeType(mime) && opts?.sessionID) {
+      const stagedPath = stageMediaAttachment({
+        sessionID: opts.sessionID,
+        data: part.data,
+        mediaType: part.mediaType,
+        filename: part.filename,
+        rootDir: opts.attachmentRootDir,
+        base64FromData: fileDataToBase64,
+      })
+      if (stagedPath) {
+        const kind = mime === "application/pdf" ? "PDF" : mime.startsWith("audio/") ? "audio" : "video"
+        blocks.push({
+          type: "text",
+          text: `[Attached ${kind}: ${name} (${part.mediaType}) saved at ${stagedPath}. Use your read_file tool to inspect it.]`,
+        })
+        continue
+      }
+    }
+
+    blocks.push({
+      type: "text",
+      text: `[Attached file: ${name} (${part.mediaType})]`,
+    })
+  }
+}
+
 /**
  * Legacy cross-model catch-up builder (pre-Thin mode).
  * @deprecated Strict Thin ACP Mode must use {@link buildThinAcpPromptBlocks} —
@@ -392,7 +483,7 @@ function isInlineBase64(data: string): boolean {
  */
 export function buildAcpPromptBlocks(
   prompt: LanguageModelV3Prompt,
-  options?: { readonly forceFullHistory?: boolean },
+  options?: { readonly forceFullHistory?: boolean } & PromptAttachmentOptions,
 ): AcpContentBlock[] {
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) {
@@ -435,23 +526,7 @@ export function buildAcpPromptBlocks(
   }
 
   if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
-      if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
-      } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
-      }
-    }
+    appendUserPromptParts(blocks, currentUserMsg.content, options)
   }
 
   if (blocks.length === 0) {
@@ -467,7 +542,10 @@ export function buildAcpPromptBlocks(
  * OpenCode tool/skill serialization. Antigravity owns its own session history
  * via `session/new` / `session/resume` — never replay non-ACP turns.
  */
-export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpContentBlock[] {
+export function buildThinAcpPromptBlocks(
+  prompt: LanguageModelV3Prompt,
+  opts?: PromptAttachmentOptions,
+): AcpContentBlock[] {
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) {
     return [{ type: "text", text: "Continue." }]
@@ -480,23 +558,7 @@ export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpCont
   const currentUserMsg = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined
   const blocks: AcpContentBlock[] = []
   if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
-      if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
-      } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
-      }
-    }
+    appendUserPromptParts(blocks, currentUserMsg.content, opts)
   }
   if (blocks.length === 0) {
     blocks.push({ type: "text", text: "Continue." })
@@ -787,7 +849,7 @@ function formatToolDigest(
  */
 export function buildTextOnlyHandoffPromptBlocks(
   prompt: LanguageModelV3Prompt,
-  options?: { readonly maxChars?: number },
+  options?: { readonly maxChars?: number } & PromptAttachmentOptions,
 ): AcpContentBlock[] {
   const maxChars = options?.maxChars ?? TEXT_ONLY_HANDOFF_MAX_CHARS
   const nonSystem = prompt.filter((m) => m.role !== "system")
@@ -875,23 +937,7 @@ export function buildTextOnlyHandoffPromptBlocks(
   }
 
   if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
-      if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
-      } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
-      }
-    }
+    appendUserPromptParts(blocks, currentUserMsg.content, options)
   }
 
   if (blocks.length === 0) {

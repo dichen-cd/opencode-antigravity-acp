@@ -483,6 +483,17 @@ export function buildAgySpawnEnv(
       }
     }
   }
+  // Prevent concurrent `agy acp` workers from racing to self-update the same binary.
+  // Preserve any explicit user setting (case-insensitive on Windows).
+  const hasAutoUpdateVar =
+    platform === "win32"
+      ? Object.keys(env).some(
+          (k) => k.toLowerCase() === "agy_cli_disable_auto_update" && env[k] !== undefined,
+        )
+      : env.AGY_CLI_DISABLE_AUTO_UPDATE !== undefined
+  if (!hasAutoUpdateVar) {
+    env.AGY_CLI_DISABLE_AUTO_UPDATE = "true"
+  }
   return env
 }
 

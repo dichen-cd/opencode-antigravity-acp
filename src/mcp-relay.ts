@@ -1,6 +1,7 @@
 import http from "node:http"
 import crypto from "node:crypto"
 import { stripUnsafeInternalLines } from "./history-sanitizer.js"
+import { sanitizeMcpInputSchema } from "./mcp-schema.js"
 
 export interface McpToolDescriptor {
   readonly name: string
@@ -24,18 +25,7 @@ export interface McpRelayHandlers {
 }
 
 export function normalizeMcpInputSchema(schema: any): Record<string, any> {
-  if (!schema || typeof schema !== "object") {
-    return { type: "object", properties: {} }
-  }
-  const copy = { ...schema }
-  if (!copy.type && copy.properties) {
-    copy.type = "object"
-  }
-  if (copy.type === "object" && !copy.properties) {
-    copy.properties = {}
-  }
-  delete copy.$schema
-  return copy
+  return sanitizeMcpInputSchema(schema)
 }
 
 export class McpRelayServer {

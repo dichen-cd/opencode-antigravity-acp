@@ -1,0 +1,376 @@
+import { describe, expect, test } from "bun:test"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { buildAgySpawnEnv } from "../src/acp-client.js"
+import { cleanupSessionAttachments } from "../src/attachments.js"
+import {
+  classifyUpstreamError,
+  extractVerificationLink,
+  parseQuotaResetMs,
+} from "../src/error-diagnostics.js"
+import { HistoryGc, resolveHistoryTtlMs } from "../src/history-gc.js"
+import {
+  buildTextOnlyHandoffPromptBlocks,
+  buildThinAcpPromptBlocks,
+} from "../src/history-sanitizer.js"
+import { normalizeMcpInputSchema } from "../src/mcp-relay.js"
+import { isRe2SafePattern, translateEcmaUnicodeToRe2 } from "../src/mcp-schema.js"
+import { sanitizeMcpToolName } from "../src/session-bridge.js"
+
+describe("buildAgySpawnEnv auto-update guard (#4)", () => {
+  test("sets AGY_CLI_DISABLE_AUTO_UPDATE=true by default and preserves explicit overrides", () => {
+    const def = buildAgySpawnEnv({ PATH: "/usr/bin" }, "darwin")
+    expect(def.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true")
+
+    const explicit = buildAgySpawnEnv(
+      { PATH: "/usr/bin", AGY_CLI_DISABLE_AUTO_UPDATE: "false" },
+      "darwin",
+    )
+    expect(explicit.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("false")
+
+    const winExplicit = buildAgySpawnEnv(
+      { Path: "C:\\Windows", agy_cli_disable_auto_update: "0" },
+      "win32",
+    )
+    expect(winExplicit.agy_cli_disable_auto_update).toBe("0")
+    expect(winExplicit.AGY_CLI_DISABLE_AUTO_UPDATE).toBeUndefined()
+  })
+})
+
+describe("MCP schema sanitization & tool name shortening (#2)", () => {
+  test("expands local $ref, flattens allOf, lowers const, and simplifies nullable unions", () => {
+    const raw = {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      $defs: {
+        Tag: { type: "string", minLength: 1 },
+        Base: {
+          type: "object",
+          properties: { id: { type: "string" } },
+          required: ["id"],
+        },
+      },
+      allOf: [
+        { $ref: "#/$defs/Base" },
+        {
+          type: "object",
+          properties: {
+            kind: { const: "item" },
+            note: { anyOf: [{ type: "string" }, { type: "null" }], description: "Optional note" },
+            tags: { type: "array", items: { $ref: "#/$defs/Tag" } },
+            rawList: { type: "array" },
+          },
+          required: ["kind"],
+        },
+      ],
+    }
+
+    const out = normalizeMcpInputSchema(raw)
+    expect(out.$schema).toBeUndefined()
+    expect(out.$defs).toBeUndefined()
+    expect(out.type).toBe("object")
+    expect(out.required).toEqual(["id", "kind"])
+    expect(out.properties.id).toEqual({ type: "string" })
+    expect(out.properties.kind).toEqual({ type: "string", enum: ["item"] })
+    expect(out.properties.note.type).toEqual(["string", "null"])
+    expect(out.properties.tags).toEqual({ type: "array", items: { type: "string", minLength: 1 } })
+    expect(Array.isArray(out.properties.rawList.items.anyOf)).toBe(true)
+  })
+
+  test("handles recursive $ref without crashing", () => {
+    const raw = {
+      $defs: {
+        Node: {
+          type: "object",
+          properties: {
+            name: { type: "string" },
+            child: { $ref: "#/$defs/Node" },
+          },
+        },
+      },
+      $ref: "#/$defs/Node",
+    }
+    const out = normalizeMcpInputSchema(raw)
+    expect(out.type).toBe("object")
+    expect(out.properties.name).toEqual({ type: "string" })
+    expect(out.properties.child.description).toContain("Recursive")
+  })
+
+  test("translates ECMA unicode escapes to RE2 and drops non-RE2 patterns into description hints", () => {
+    expect(translateEcmaUnicodeToRe2("^\\u0041\\u{1F600}$")).toBe("^\\x{0041}\\x{1F600}$")
+    expect(translateEcmaUnicodeToRe2("\\uD83D\\uDE00")).toBe("\\x{1F600}")
+    expect(isRe2SafePattern("^[a-z0-9_-]+$")).toBe(true)
+    expect(isRe2SafePattern("^(?!bad).*$")).toBe(false)
+    expect(isRe2SafePattern("([a-z])\\1")).toBe(false)
+
+    const out = normalizeMcpInputSchema({
+      type: "object",
+      properties: {
+        ok: { type: "string", pattern: "^\\u0041+$" },
+        lookahead: { type: "string", pattern: "^(?!admin)[a-z]+$", description: "Username" },
+      },
+    })
+    expect(out.properties.ok.pattern).toBe("^\\x{0041}+$")
+    expect(out.properties.lookahead.pattern).toBeUndefined()
+    expect(out.properties.lookahead.description).toContain("pattern: ^(?!admin)[a-z]+$")
+  })
+
+  test("shortens tool names over 50 chars deterministically and resolves collisions within 50 chars", () => {
+    const used = new Set<string>()
+    expect(sanitizeMcpToolName("execute", used)).toBe("execute")
+
+    const longA = "mcp__plugin_very_long_namespace_server__operation_alpha_extra_long_name"
+    const longB = "mcp__plugin_very_long_namespace_server__operation_beta_extra_long_name"
+    const safeA = sanitizeMcpToolName(longA, used)
+    const safeB = sanitizeMcpToolName(longB, used)
+    expect(safeA.length).toBeLessThanOrEqual(50)
+    expect(safeB.length).toBeLessThanOrEqual(50)
+    expect(safeA).not.toBe(safeB)
+
+    const dupA = sanitizeMcpToolName(longA, used)
+    expect(dupA.length).toBeLessThanOrEqual(50)
+    expect(dupA).not.toBe(safeA)
+  })
+})
+
+describe("Upstream error diagnostics & dynamic quota reset (#3)", () => {
+  test("parses Resets in durations accurately", () => {
+    expect(parseQuotaResetMs("Resets in 95h50m36s")).toEqual({
+      ms: (95 * 3600 + 50 * 60 + 36) * 1000,
+      label: "95h50m36s",
+    })
+    expect(parseQuotaResetMs("Please retry. Resets in 25s.")).toEqual({
+      ms: 25_000,
+      label: "25s",
+    })
+    expect(parseQuotaResetMs("Resets in 1d2h")).toEqual({
+      ms: (24 + 2) * 3600 * 1000,
+      label: "1d2h",
+    })
+    expect(parseQuotaResetMs("no duration here")).toBeUndefined()
+  })
+
+  test("extracts verification links while skipping support.google.com", () => {
+    const body =
+      'VALIDATION_REQUIRED {"url":"https://support.google.com/antigravity","description":"Learn more"} ' +
+      '{"url":"https://accounts.google.com/verify/challenge?id=123\\u0026foo=bar","description":"Verify account"}'
+    expect(extractVerificationLink(body)).toBe(
+      "https://accounts.google.com/verify/challenge?id=123&foo=bar",
+    )
+  })
+
+  test("classifies 403 subtypes and pool-specific 429 resets", () => {
+    const tos = classifyUpstreamError(
+      "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service.",
+      "gemini",
+    )
+    expect(tos.kind).toBe("tos_disabled")
+    expect(tos.isGlobal).toBe(true)
+
+    const lic = classifyUpstreamError(
+      "Eligibility check failed: PERMISSION_DENIED (code 403): You do not have a valid license of this product. (#3501).",
+      "gemini",
+    )
+    expect(lic.kind).toBe("license_refused")
+    expect(lic.isGlobal).toBe(true)
+
+    const verify = classifyUpstreamError(
+      "Verification Required. Please verify your account in your browser to continue: https://accounts.google.com/verify/abc",
+      "claude-gpt",
+    )
+    expect(verify.kind).toBe("verification_required")
+    expect(verify.isGlobal).toBe(true)
+    expect(verify.verifyLink).toBe("https://accounts.google.com/verify/abc")
+    expect(verify.userMessage).toContain("https://accounts.google.com/verify/abc")
+
+    const thirdParty = classifyUpstreamError(
+      "Third-party quota reached. Resets in 20s.: RESOURCE_EXHAUSTED (code 429)",
+      "other",
+    )
+    expect(thirdParty.kind).toBe("quota_exhausted")
+    expect(thirdParty.isGlobal).toBe(false)
+    expect(thirdParty.bucket).toBe("claude-gpt")
+    expect(thirdParty.cooldownMs).toBe(20_000)
+    expect(thirdParty.userMessage).toContain("reset in 20s")
+
+    const longIndividual = classifyUpstreamError(
+      "Individual quota reached. Resets in 95h50m36s.: RESOURCE_EXHAUSTED (code 429)",
+      "other",
+    )
+    expect(longIndividual.bucket).toBe("gemini")
+    expect(longIndividual.cooldownMs).toBe(5 * 60_000) // capped local breaker
+    expect(longIndividual.userMessage).toContain("reset in 95h50m36s")
+
+    // Known model bucket stays authoritative (e.g. Claude hitting Individual quota message)
+    const claudeQuota = classifyUpstreamError(
+      "Individual quota reached. Resets in 30s.: RESOURCE_EXHAUSTED (code 429)",
+      "claude-gpt",
+    )
+    expect(claudeQuota.bucket).toBe("claude-gpt")
+    expect(claudeQuota.cooldownMs).toBe(30_000)
+  })
+})
+
+describe("Non-image attachments & prompt image cap (#5)", () => {
+  test("decodes text/JSON attachments inline, stages PDF/audio/video to disk, and enforces image cap", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "acp-att-test-"))
+    try {
+      const jsonB64 = Buffer.from('{"hello":"world"}', "utf8").toString("base64")
+      const pdfBytes = Buffer.from("%PDF-1.4\nfake-pdf-body\n", "utf8")
+      const smallImgB64 = Buffer.alloc(1024, 0xaa).toString("base64")
+      const bigImgB64 = Buffer.alloc(4096, 0xbb).toString("base64")
+
+      const prompt = [
+        {
+          role: "user" as const,
+          content: [
+            { type: "text" as const, text: "Check these files" },
+            {
+              type: "file" as const,
+              filename: "config.json",
+              mediaType: "application/json",
+              data: `data:application/json;base64,${jsonB64}`,
+            },
+            {
+              type: "file" as const,
+              filename: "report.pdf",
+              mediaType: "application/pdf",
+              data: new Uint8Array(pdfBytes),
+            },
+            {
+              type: "file" as const,
+              filename: "ok.png",
+              mediaType: "image/png",
+              data: smallImgB64,
+            },
+            {
+              type: "file" as const,
+              filename: "too-big.png",
+              mediaType: "image/png",
+              data: bigImgB64,
+            },
+          ],
+        },
+      ]
+
+      const blocks = buildThinAcpPromptBlocks(prompt as any, {
+        sessionID: "ses_att_1",
+        attachmentRootDir: tmpRoot,
+        maxImageBytes: 2048,
+      })
+
+      expect(blocks[0]).toEqual({ type: "text", text: "Check these files" })
+      expect(blocks[1]).toEqual({
+        type: "text",
+        text: '[Attached file: config.json (application/json)]\n{"hello":"world"}\n[End of attached file]',
+      })
+      expect(blocks[2].type).toBe("text")
+      const pdfText = (blocks[2] as { type: "text"; text: string }).text
+      expect(pdfText).toContain("Attached PDF: report.pdf")
+      const match = /saved at ([^\s]+\.pdf)\./.exec(pdfText)
+      expect(match).not.toBeNull()
+      const stagedPath = match![1]
+      expect(fs.existsSync(stagedPath)).toBe(true)
+      expect(fs.readFileSync(stagedPath)).toEqual(pdfBytes)
+
+      expect(blocks[3]).toEqual({ type: "image", data: smallImgB64, mimeType: "image/png" })
+      expect(blocks[4].type).toBe("text")
+      expect((blocks[4] as { type: "text"; text: string }).text).toContain("Attached image omitted: too-big.png")
+
+      // Handoff builder shares the same attachment behavior
+      const handoff = buildTextOnlyHandoffPromptBlocks(prompt as any, {
+        sessionID: "ses_att_1",
+        attachmentRootDir: tmpRoot,
+        maxImageBytes: 2048,
+      })
+      expect(handoff.some((b) => b.type === "text" && b.text.includes('{"hello":"world"}'))).toBe(true)
+
+      // Cleanup removes staged files
+      cleanupSessionAttachments("ses_att_1", tmpRoot)
+      expect(fs.existsSync(stagedPath)).toBe(false)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("Plugin-owned session disk GC (#7)", () => {
+  test("prunes only expired plugin-owned sessions while protecting native, held, fresh, and symlinked entries", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "acp-gc-test-"))
+    try {
+      const agyDir = path.join(tmp, "antigravity-cli")
+      const convDir = path.join(agyDir, "conversations")
+      const brainDir = path.join(agyDir, "brain")
+      fs.mkdirSync(convDir, { recursive: true })
+      fs.mkdirSync(brainDir, { recursive: true })
+
+      const makeSession = (id: string, mtimeMs: number) => {
+        const db = path.join(convDir, `${id}.db`)
+        const wal = path.join(convDir, `${id}.db-wal`)
+        const brain = path.join(brainDir, id)
+        fs.writeFileSync(db, "db")
+        fs.writeFileSync(wal, "wal")
+        fs.mkdirSync(brain, { recursive: true })
+        fs.writeFileSync(path.join(brain, "log.txt"), "log")
+        const t = new Date(mtimeMs)
+        fs.utimesSync(db, t, t)
+        fs.utimesSync(wal, t, t)
+        fs.utimesSync(brain, t, t)
+      }
+
+      const now = Date.now()
+      const oldTime = now - 10 * 24 * 60 * 60 * 1000
+      const freshTime = now - 1000
+
+      makeSession("owned-expired", oldTime)
+      makeSession("owned-held", oldTime)
+      makeSession("owned-touched-externally", freshTime)
+      makeSession("native-untracked", oldTime)
+
+      // Symlink trap: must never follow or delete target outside agyDir
+      const outside = path.join(tmp, "outside-secret.txt")
+      fs.writeFileSync(outside, "keep")
+      fs.symlinkSync(outside, path.join(convDir, "owned-symlink.db"))
+
+      const manifestFile = path.join(tmp, "state", "made-sessions.json")
+      const gc = new HistoryGc({
+        manifestFile,
+        agyDir,
+        ttlMs: 7 * 24 * 60 * 60 * 1000,
+      })
+
+      await gc.recordSession("owned-expired", oldTime)
+      await gc.recordSession("owned-held", oldTime)
+      await gc.recordSession("owned-touched-externally", oldTime)
+      await gc.recordSession("owned-symlink", oldTime)
+
+      const res = await gc.pruneStaleSessions(() => new Set(["owned-held"]), { now, force: true })
+      expect(res.removed).toBe(1)
+
+      // Expired owned session was removed
+      expect(fs.existsSync(path.join(convDir, "owned-expired.db"))).toBe(false)
+      expect(fs.existsSync(path.join(convDir, "owned-expired.db-wal"))).toBe(false)
+      expect(fs.existsSync(path.join(brainDir, "owned-expired"))).toBe(false)
+
+      // Held, externally modified, native untracked, and symlinked entries remain intact
+      expect(fs.existsSync(path.join(convDir, "owned-held.db"))).toBe(true)
+      expect(fs.existsSync(path.join(convDir, "owned-touched-externally.db"))).toBe(true)
+      expect(fs.existsSync(path.join(convDir, "native-untracked.db"))).toBe(true)
+      expect(fs.existsSync(outside)).toBe(true)
+      expect(fs.lstatSync(path.join(convDir, "owned-symlink.db")).isSymbolicLink()).toBe(true)
+
+      // Immediate delete of owned session works, unowned is refused
+      expect(await gc.removeOwnedSession("native-untracked")).toBe("unowned")
+      expect(fs.existsSync(path.join(convDir, "native-untracked.db"))).toBe(true)
+
+      expect(await gc.removeOwnedSession("owned-held", new Set(["owned-held"]))).toBe("unowned")
+      expect(await gc.removeOwnedSession("owned-held")).toBe("removed")
+      expect(fs.existsSync(path.join(convDir, "owned-held.db"))).toBe(false)
+
+      // TTL=0 disables GC
+      expect(resolveHistoryTtlMs(undefined, { ANTIGRAVITY_ACP_HISTORY_TTL_MS: "0" })).toBe(0)
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+})

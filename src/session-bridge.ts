@@ -1,3 +1,4 @@
+import crypto from "node:crypto"
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
@@ -25,7 +26,10 @@ import {
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from "./acp-client.js"
+import { cleanupSessionAttachments } from "./attachments.js"
 import { logNativeTool } from "./debug-tools-log.js"
+import { classifyUpstreamError } from "./error-diagnostics.js"
+import { HistoryGc } from "./history-gc.js"
 import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
@@ -323,14 +327,6 @@ export function quotaBucketForModel(modelID: string): QuotaBucket {
   return "other"
 }
 
-/**
- * Fatal/auth-level errors trip the "global" cooldown (all models blocked).
- * Everything else reaching the breaker is pool quota exhaustion.
- */
-function isGlobalBreakerError(message: string): boolean {
-  return /\(code 403\)|PERMISSION_DENIED/i.test(message)
-}
-
 let sharedCatalog: readonly AcpDiscoveredModel[] | undefined
 let sharedDiscoveryPromise: Promise<readonly AcpDiscoveredModel[]> | undefined
 
@@ -427,13 +423,25 @@ function buildUsage(
   }
 }
 
-function sanitizeMcpToolName(name: string, used: Set<string>): string {
+const MAX_MCP_TOOL_NAME_LEN = 50
+
+export function sanitizeMcpToolName(name: string, used: Set<string>): string {
   let base = name.replace(/[^a-zA-Z0-9_-]/g, "_")
   if (!base) base = "tool"
+  if (base.length > MAX_MCP_TOOL_NAME_LEN) {
+    // agy prefixes MCP tools (`mcp_oc_<name>`) and Gemini enforces a 64-char limit.
+    // Keep a deterministic hash prefix + readable tail within 50 chars.
+    const hash = crypto.createHash("sha256").update(name).digest("hex").slice(0, 8)
+    const tailLen = MAX_MCP_TOOL_NAME_LEN - hash.length - 1
+    const tail = base.slice(-tailLen).replace(/^_+/, "") || "tool"
+    base = `${hash}_${tail}`
+  }
   let candidate = base
   let n = 2
   while (used.has(candidate)) {
-    candidate = `${base}_${n++}`
+    const suffix = `_${n++}`
+    const prefix = base.slice(0, Math.max(1, MAX_MCP_TOOL_NAME_LEN - suffix.length))
+    candidate = `${prefix}${suffix}`
   }
   used.add(candidate)
   return candidate
@@ -525,6 +533,7 @@ export class SessionBridgeManager {
    */
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
+  private readonly historyGc: HistoryGc
 
   constructor(
     private readonly ctx: Plugin.Context,
@@ -536,6 +545,7 @@ export class SessionBridgeManager {
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
       readonly readPreamble?: typeof readAcpPreamble
+      readonly historyGc?: HistoryGc
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -543,6 +553,10 @@ export class SessionBridgeManager {
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
+    // In unit tests that inject a fake `createProc` without an explicit `historyGc`,
+    // keep disk GC disabled so tests never touch the user's real ~/.local/state.
+    this.historyGc =
+      options?.historyGc ?? new HistoryGc({ enabled: options?.createProc === undefined })
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
     }
@@ -557,6 +571,10 @@ export class SessionBridgeManager {
   }
 
   async start(): Promise<void> {
+    if (!this.disposed) {
+      // Fire-and-forget throttled GC of expired plugin-owned agy session files.
+      void this.historyGc.pruneStaleSessions(() => this.heldAcpSessionIds()).catch(() => {})
+    }
     // Lazy: only start the loopback relay when at least one session has
     // Code Mode enabled. Pure ACP opt-out sessions never need it.
     for (const s of this.sessions.values()) {
@@ -565,6 +583,14 @@ export class SessionBridgeManager {
         return
       }
     }
+  }
+
+  private heldAcpSessionIds(): Set<string> {
+    const held = new Set<string>()
+    for (const s of this.sessions.values()) {
+      if (s.acpSessionId) held.add(s.acpSessionId)
+    }
+    return held
   }
 
   getModels(): readonly AcpDiscoveredModel[] {
@@ -721,8 +747,9 @@ export class SessionBridgeManager {
   private tripCircuitBreaker(
     reason: string,
     bucket: CooldownBucket = "global",
+    durationMs = 60_000,
   ): { until: number; reason: string } {
-    const until = Date.now() + 60_000
+    const until = Date.now() + durationMs
     const trimmed = reason.trim().slice(0, 180)
     this.cooldownsByBucket.set(bucket, { until, reason: trimmed })
     this.persistCooldownForBucket(bucket, until, trimmed)
@@ -1078,6 +1105,7 @@ export class SessionBridgeManager {
         s.settlingPrompt = undefined
         s.lastContextUsed = undefined
         this.untrackWarmedIdle(sessionID)
+        cleanupSessionAttachments(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
         if (s.resetLock === resetGate) s.resetLock = undefined
@@ -1089,11 +1117,20 @@ export class SessionBridgeManager {
   }
 
   async deleteSession(sessionID: string): Promise<void> {
+    cleanupSessionAttachments(sessionID)
     if (this.sessions.has(sessionID)) {
+      const priorAcpId = this.sessions.get(sessionID)?.acpSessionId
+      const storedAcpId =
+        priorAcpId ?? (await this.runStorageGet(sessionID).catch(() => undefined))
       await this.resetSession(sessionID)
       const s = this.sessions.get(sessionID)
       if (s && !s.activeTurn && !s.startLock) {
         this.sessions.delete(sessionID)
+      }
+      if (storedAcpId) {
+        void this.historyGc
+          .removeOwnedSession(storedAcpId, this.heldAcpSessionIds())
+          .catch(() => {})
       }
       this.notifyChanged(sessionID)
       return
@@ -1116,6 +1153,9 @@ export class SessionBridgeManager {
         }
       }
       if (firstErr !== undefined) throw firstErr
+      void this.historyGc
+        .removeOwnedSession(stored, this.heldAcpSessionIds())
+        .catch(() => {})
       this.notifyChanged(sessionID)
     }
   }
@@ -1519,6 +1559,7 @@ export class SessionBridgeManager {
             const res = await proc.newSession({ cwd: s.cwd, mcpServers })
             if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
             s.acpSessionId = String(res.sessionId)
+            void this.historyGc.recordSession(s.acpSessionId).catch(() => {})
             s.pendingPreambleSessionId = s.acpSessionId
             s.acpToolsSignature = acpToolsSignatureFor(s)
             s.lastModelId = undefined
@@ -1679,6 +1720,11 @@ export class SessionBridgeManager {
             cwd: s.cwd,
             mcpServers,
           })
+          if (res?.sessionId) {
+            void this.historyGc.recordSession(String(res.sessionId)).catch(() => {})
+          }
+        } else {
+          void this.historyGc.touchSession(resumedSessionId).catch(() => {})
         }
 
         const deliveredPreambleId = freshSession
@@ -2318,9 +2364,21 @@ export class SessionBridgeManager {
       if (STREAMED_API_ERROR_PATTERN.test(text)) {
         turn.abortedOnApiError = true
         const bannerLine = text.trimStart().split(/\r?\n/, 1)[0] ?? text
-        if (isGlobalBreakerError(bannerLine)) {
+        const diag = classifyUpstreamError(
+          bannerLine,
+          quotaBucketForModel(s.lastModelId ?? ""),
+          "stream",
+        )
+        // Use full streamed text for user display while classifying strictly on the banner line.
+        const fullDiag = classifyUpstreamError(
+          text,
+          quotaBucketForModel(s.lastModelId ?? ""),
+          "stream",
+        )
+        const effectiveGlobal = diag.isGlobal
+        if (effectiveGlobal) {
           // Fatal/auth-level: trip the global breaker and tear the session down.
-          const rec = this.tripCircuitBreaker(text, "global")
+          const rec = this.tripCircuitBreaker(text, "global", diag.cooldownMs)
           s.lastError = rec.reason
           void this.runStorageRemove(s.sessionID)
 
@@ -2343,15 +2401,15 @@ export class SessionBridgeManager {
           this.finishTurnCleanStop(
             s,
             turn,
-            `Antigravity ACP halted immediately after 1st upstream error to prevent retry loops:\n${text.trim()}`,
+            diag.kind === fullDiag.kind ? fullDiag.userMessage : diag.userMessage,
             "api_error_halted",
           )
         } else {
           // Model-pool quota: trip only this model's bucket and keep the live
           // session intact (proc, acpSessionId, and storage all preserved) so
           // switching to a healthy model in another pool resumes seamlessly.
-          const bucket = quotaBucketForModel(s.lastModelId ?? "")
-          const rec = this.tripCircuitBreaker(text, bucket)
+          const bucket = diag.bucket === "global" ? quotaBucketForModel(s.lastModelId ?? "") : diag.bucket
+          const rec = this.tripCircuitBreaker(text, bucket, fullDiag.cooldownMs)
           s.lastError = rec.reason
           if (s.proc && !s.proc.isClosed && s.acpSessionId) {
             s.proc.notifyCancel(s.acpSessionId)
@@ -2360,7 +2418,7 @@ export class SessionBridgeManager {
           this.finishTurnCleanStop(
             s,
             turn,
-            `Antigravity ACP halted this turn on a ${bucket} quota error (60s cooldown for ${bucket} models — other model pools are unaffected, switch models to continue immediately):\n${text.trim()}`,
+            fullDiag.isGlobal ? diag.userMessage : fullDiag.userMessage,
             "quota_cooldown",
           )
         }
@@ -2971,8 +3029,8 @@ export class SessionBridgeManager {
         assertAuxiliaryIdle()
         const promptBlocks =
           needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
-            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
-            : buildThinAcpPromptBlocks(options.prompt)
+            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000, sessionID })
+            : buildThinAcpPromptBlocks(options.prompt, { sessionID })
 
         const turn: ActiveTurn = {
           bufferedParts: [],
@@ -3058,9 +3116,14 @@ export class SessionBridgeManager {
 
               if (API_ERROR_ABORT_PATTERN.test(error.message)) {
                 turn.abortedOnApiError = true
-                if (isGlobalBreakerError(error.message)) {
+                const diag = classifyUpstreamError(
+                  error.message,
+                  quotaBucketForModel(s.lastModelId ?? modelID),
+                  "rpc",
+                )
+                if (diag.isGlobal) {
                   // Fatal/auth-level: trip the global breaker and tear the session down.
-                  const rec = bridge.tripCircuitBreaker(error.message, "global")
+                  const rec = bridge.tripCircuitBreaker(error.message, "global", diag.cooldownMs)
                   s.lastError = rec.reason
                   void bridge.runStorageRemove(sessionID)
                   bridge.intentionallyDisposed.add(proc)
@@ -3076,7 +3139,7 @@ export class SessionBridgeManager {
                   bridge.finishTurnCleanStop(
                     s,
                     turn,
-                    `Antigravity ACP halted immediately after upstream API error to prevent retry loops:\n${error.message}`,
+                    diag.userMessage,
                     "api_error_halted",
                   )
                 } else {
@@ -3085,7 +3148,8 @@ export class SessionBridgeManager {
                   // resumes the same session seamlessly.
                   const rec = bridge.tripCircuitBreaker(
                     error.message,
-                    quotaBucketForModel(s.lastModelId ?? modelID),
+                    diag.bucket,
+                    diag.cooldownMs,
                   )
                   s.lastError = rec.reason
                   if (!proc.isClosed) {
@@ -3094,7 +3158,7 @@ export class SessionBridgeManager {
                   bridge.finishTurnCleanStop(
                     s,
                     turn,
-                    `Antigravity ACP halted this turn on a quota error (60s cooldown for this model pool — other pools are unaffected, switch models to continue immediately):\n${error.message}`,
+                    diag.userMessage,
                     "quota_cooldown",
                   )
                 }
