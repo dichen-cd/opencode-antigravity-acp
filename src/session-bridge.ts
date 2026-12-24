@@ -1,4 +1,6 @@
 import crypto from "node:crypto"
+import fs from "node:fs"
+import path from "node:path"
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
@@ -29,7 +31,7 @@ import {
 import { cleanupSessionAttachments } from "./attachments.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import { classifyUpstreamError } from "./error-diagnostics.js"
-import { HistoryGc } from "./history-gc.js"
+import { HistoryGc, defaultAgyDataDir } from "./history-gc.js"
 import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
@@ -55,10 +57,10 @@ const OPENCODE_QUESTION_TOOL = "question"
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
 export const PLAN_MODE_HINT =
-  "[OpenCode Plan Mode] OpenCode is currently in Plan mode. Do not modify workspace files or run mutating commands; only research, discuss, and plan until the user switches back to Build mode."
+  "[OpenCode Plan Mode] OpenCode is currently in Plan mode. Do not modify workspace files or run mutating commands; only research, discuss, and plan (writing .md plans inside your artifact directory or .opencode/plans/ is allowed) until the user switches back to Build mode.\n\n"
 
 export const BUILD_MODE_HINT =
-  "[OpenCode Build Mode] OpenCode switched back to Build mode. Editing workspace files and running commands are now allowed."
+  "[OpenCode Build Mode] OpenCode switched back to Build mode. Editing workspace files and running commands are now allowed.\n\n"
 
 const READ_ONLY_PERMISSION_KINDS = new Set(["read", "search", "fetch"])
 const READ_ONLY_PERMISSION_TOOLS = new Set([
@@ -114,6 +116,130 @@ export function isReadOnlyAcpPermission(
   if (kind && READ_ONLY_PERMISSION_KINDS.has(kind)) return true
   if (name && READ_ONLY_PERMISSION_TOOLS.has(name)) return true
   return false
+}
+
+const PLAN_WRITE_TOOL_NAMES = new Set([
+  "write_file",
+  "write_to_file",
+  "edit_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "write",
+  "edit",
+])
+
+function resolvePathViaExistingAncestor(targetPath: string): string | undefined {
+  if (!targetPath || targetPath.includes("\0")) return undefined
+  const resolved = path.resolve(targetPath)
+  const suffix: string[] = []
+  let cur = resolved
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur)
+      return suffix.length > 0 ? path.join(real, ...suffix) : real
+    } catch (err: any) {
+      if (err?.code !== "ENOENT") return undefined
+      const parent = path.dirname(cur)
+      if (parent === cur) return undefined
+      suffix.unshift(path.basename(cur))
+      cur = parent
+    }
+  }
+}
+
+function extractWriteTargetPaths(
+  toolCall?: AcpPermissionRequestParams["toolCall"],
+): string[] {
+  const paths: string[] = []
+  if (Array.isArray(toolCall?.locations)) {
+    for (const loc of toolCall.locations) {
+      if (typeof loc?.path === "string" && loc.path.trim()) {
+        paths.push(loc.path.trim())
+      }
+    }
+  }
+  if (paths.length === 0 && toolCall?.rawInput && typeof toolCall.rawInput === "object") {
+    const raw = toolCall.rawInput as Record<string, unknown>
+    for (const key of ["Path", "TargetFile", "AbsolutePath", "filePath", "path"]) {
+      const val = raw[key]
+      if (typeof val === "string" && val.trim()) {
+        paths.push(val.trim())
+        break
+      }
+    }
+  }
+  return paths
+}
+
+function safeAllowedSubdir(parentDir: string, ...segments: string[]): string | undefined {
+  const realParent = resolvePathViaExistingAncestor(parentDir)
+  if (!realParent) return undefined
+  let cur = realParent
+  for (const seg of segments) {
+    cur = path.join(cur, seg)
+    try {
+      const stat = fs.lstatSync(cur)
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return undefined
+    } catch (err: any) {
+      if (err?.code !== "ENOENT") return undefined
+    }
+  }
+  return cur
+}
+
+/**
+ * Narrow Plan-mode allowlist (Option 2): permits `.md` file writes/edits ONLY
+ * strictly inside `agy`'s artifact brain directory (`~/.gemini/antigravity-cli/brain/`)
+ * or OpenCode's workspace plan directory (`<cwd>/.opencode/plans/`).
+ * Rejects path traversal, symlinks, non-`.md` files, shell commands, and workspace files.
+ */
+export function isAllowedPlanArtifactWrite(
+  toolCall: AcpPermissionRequestParams["toolCall"] | undefined,
+  cwd: string,
+  agyDir: string = defaultAgyDataDir(),
+): boolean {
+  if (!toolCall) return false
+  const kind = toolCall.kind?.trim().toLowerCase()
+  const name = toolCall.name?.trim().toLowerCase() ?? ""
+
+  // Only file write/edit tools — never shell execution, delete, or move.
+  if (kind === "execute" || kind === "delete" || kind === "move") return false
+  const isFileWriteOrEdit =
+    kind === "edit" || kind === "write" || PLAN_WRITE_TOOL_NAMES.has(name)
+  if (!isFileWriteOrEdit) return false
+
+  const rawPaths = extractWriteTargetPaths(toolCall)
+  if (rawPaths.length === 0) return false
+
+  const allowedRoots = [
+    safeAllowedSubdir(agyDir, "brain"),
+    cwd ? safeAllowedSubdir(cwd, ".opencode", "plans") : undefined,
+  ].filter((r): r is string => Boolean(r))
+  if (allowedRoots.length === 0) return false
+
+  for (const rawPath of rawPaths) {
+    if (rawPath.includes("\0")) return false
+    const abs = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath)
+    if (!abs.toLowerCase().endsWith(".md")) return false
+
+    // If target already exists, reject symlinks directly.
+    try {
+      const stat = fs.lstatSync(abs)
+      if (stat.isSymbolicLink() || stat.isDirectory()) return false
+    } catch (err: any) {
+      if (err?.code !== "ENOENT") return false
+    }
+
+    const realTarget = resolvePathViaExistingAncestor(abs)
+    if (!realTarget || !realTarget.toLowerCase().endsWith(".md")) return false
+
+    const insideAllowed = allowedRoots.some(
+      (root) => realTarget.startsWith(root + path.sep),
+    )
+    if (!insideAllowed) return false
+  }
+
+  return true
 }
 
 /**
@@ -2100,11 +2226,18 @@ export class SessionBridgeManager {
 
     const agent = this.resolveAgentForSession(s)
     const activeMode = effectiveAcpMode(s.mode, agent)
-    if (activeMode === "plan" && !isReadOnlyAcpPermission(params.toolCall)) {
-      // Option 2A: hard-deny any non-read-only permission request in Plan mode.
-      return denyOpt
-        ? { outcome: "selected", optionId: denyOpt.optionId }
-        : { outcome: "cancelled" }
+    if (activeMode === "plan") {
+      if (isAllowedPlanArtifactWrite(params.toolCall, s.cwd, this.historyGc.agyDir)) {
+        return allowOpt
+          ? { outcome: "selected", optionId: allowOpt.optionId }
+          : { outcome: "cancelled" }
+      }
+      if (!isReadOnlyAcpPermission(params.toolCall)) {
+        // Option 2A: hard-deny any non-read-only permission request outside plan dirs.
+        return denyOpt
+          ? { outcome: "selected", optionId: denyOpt.optionId }
+          : { outcome: "cancelled" }
+      }
     }
     if (activeMode === "auto") {
       return allowOpt

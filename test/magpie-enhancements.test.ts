@@ -22,6 +22,7 @@ import {
   PLAN_MODE_HINT,
   SessionBridgeManager,
   effectiveAcpMode,
+  isAllowedPlanArtifactWrite,
   isReadOnlyAcpPermission,
   mapAcpPermissionAction,
   sanitizeMcpToolName,
@@ -607,8 +608,183 @@ describe("OpenCode Plan/Build mode synchronization", () => {
         } as any)).stream,
       )
       expect(promptCalls[5].map((b) => b.text)).toEqual(["/plan design next step"])
+
+      // Turn 7: Plan mode allows .md writes inside .opencode/plans/ while still denying workspace files
+      nextToolCall = {
+        toolCallId: "tc-plan-md",
+        name: "write_file",
+        kind: "edit",
+        title: "Write plan",
+        rawInput: { Path: "/tmp/.opencode/plans/design.md" },
+      }
+      await drain(
+        (await lm.doStream({
+          prompt: userPrompt("save plan"),
+          headers: { "x-opencode-session-id": "ses-plan", "x-opencode-agent": "plan" },
+        } as any)).stream,
+      )
+      expect(permissionOutcome).toEqual({ outcome: "selected", optionId: "allow_once" })
     } finally {
       await bridge.disposeAll()
+    }
+  })
+
+  test("isAllowedPlanArtifactWrite strictly limits Plan writes to brain/ and .opencode/plans/ .md files", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "acp-plan-allow-"))
+    try {
+      const cwd = path.join(tmp, "repo")
+      const agyDir = path.join(tmp, "agy-data")
+      const brainConv = path.join(agyDir, "brain", "conv-1")
+      const plansDir = path.join(cwd, ".opencode", "plans")
+      fs.mkdirSync(brainConv, { recursive: true })
+      fs.mkdirSync(plansDir, { recursive: true })
+
+      // Allowed: .md in agy brain and .opencode/plans (existing and non-existing subdirs)
+      expect(
+        isAllowedPlanArtifactWrite(
+          {
+            toolCallId: "1",
+            name: "write_file",
+            kind: "edit",
+            rawInput: { Path: path.join(brainConv, "implementation_plan.md") },
+          },
+          cwd,
+          agyDir,
+        ),
+      ).toBe(true)
+      expect(
+        isAllowedPlanArtifactWrite(
+          {
+            toolCallId: "2",
+            name: "edit_file",
+            kind: "edit",
+            rawInput: { Path: path.join(plansDir, "sub", "plan.MD") },
+          },
+          cwd,
+          agyDir,
+        ),
+      ).toBe(true)
+
+      // Denied: workspace TODO.md / plan.md / code files
+      expect(
+        isAllowedPlanArtifactWrite(
+          {
+            toolCallId: "3",
+            name: "write_file",
+            kind: "edit",
+            rawInput: { Path: path.join(cwd, "TODO.md") },
+          },
+          cwd,
+          agyDir,
+        ),
+      ).toBe(false)
+      expect(
+        isAllowedPlanArtifactWrite(
+          {
+            toolCallId: "4",
+            name: "write_file",
+            kind: "edit",
+            rawInput: { Path: path.join(cwd, "plan.md") },
+          },
+          cwd,
+          agyDir,
+        ),
+      ).toBe(false)
+
+      // Denied: non-.md inside allowed dir, path traversal, shell command
+      expect(
+        isAllowedPlanArtifactWrite(
+          {
+            toolCallId: "5",
+            name: "write_file",
+            kind: "edit",
+            rawInput: { Path: path.join(plansDir, "run.sh") },
+          },
+          cwd,
+          agyDir,
+        ),
+      ).toBe(false)
+      expect(
+        isAllowedPlanArtifactWrite(
+          {
+            toolCallId: "6",
+            name: "write_file",
+            kind: "edit",
+            rawInput: { Path: path.join(plansDir, "..", "..", "README.md") },
+          },
+          cwd,
+          agyDir,
+        ),
+      ).toBe(false)
+      expect(
+        isAllowedPlanArtifactWrite(
+          {
+            toolCallId: "7",
+            name: "run_command",
+            kind: "execute",
+            rawInput: { Path: path.join(plansDir, "plan.md"), CommandLine: "echo hi" },
+          },
+          cwd,
+          agyDir,
+        ),
+      ).toBe(false)
+
+      // Denied: symlink escape from inside .opencode/plans/ to workspace file
+      const outside = path.join(cwd, "README.md")
+      fs.writeFileSync(outside, "real")
+      const symlinkFile = path.join(plansDir, "escape.md")
+      fs.symlinkSync(outside, symlinkFile)
+      expect(
+        isAllowedPlanArtifactWrite(
+          {
+            toolCallId: "8",
+            name: "write_file",
+            kind: "edit",
+            rawInput: { Path: symlinkFile },
+          },
+          cwd,
+          agyDir,
+        ),
+      ).toBe(false)
+
+      // Denied: symlinked subdir escape
+      const symlinkSub = path.join(plansDir, "linked")
+      fs.symlinkSync(cwd, symlinkSub)
+      expect(
+        isAllowedPlanArtifactWrite(
+          {
+            toolCallId: "9",
+            name: "write_file",
+            kind: "edit",
+            rawInput: { Path: path.join(symlinkSub, "TODO.md") },
+          },
+          cwd,
+          agyDir,
+        ),
+      ).toBe(false)
+
+      // Denied: mixed batch locations where one path escapes
+      expect(
+        isAllowedPlanArtifactWrite(
+          {
+            toolCallId: "10",
+            name: "edit_file",
+            kind: "edit",
+            locations: [
+              { path: path.join(plansDir, "ok.md") },
+              { path: path.join(cwd, "TODO.md") },
+            ],
+          },
+          cwd,
+          agyDir,
+        ),
+      ).toBe(false)
+
+      // Mode hints end with blank line separator
+      expect(PLAN_MODE_HINT.endsWith("\n\n")).toBe(true)
+      expect(BUILD_MODE_HINT.endsWith("\n\n")).toBe(true)
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
     }
   })
 })
