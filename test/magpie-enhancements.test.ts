@@ -629,39 +629,62 @@ describe("OpenCode Plan/Build mode synchronization", () => {
     }
   })
 
-  test("isAllowedPlanArtifactWrite strictly limits Plan writes to brain/ and .opencode/plans/ .md files", () => {
+  test("isAllowedPlanArtifactWrite strictly limits Plan writes to verified Antigravity and OpenCode plan dirs", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "acp-plan-allow-"))
     try {
+      const home = path.join(tmp, "home")
       const cwd = path.join(tmp, "repo")
-      const agyDir = path.join(tmp, "agy-data")
+      const agyDir = path.join(home, ".gemini", "antigravity-cli")
       const brainConv = path.join(agyDir, "brain", "conv-1")
+      const appBrain = path.join(home, ".gemini", "antigravity", "brain", "conv-2")
       const plansDir = path.join(cwd, ".opencode", "plans")
+      const globalPlanDir = path.join(home, ".opencode", "plan")
+      const xdgData = path.join(tmp, "xdg-data")
       fs.mkdirSync(brainConv, { recursive: true })
+      fs.mkdirSync(appBrain, { recursive: true })
       fs.mkdirSync(plansDir, { recursive: true })
+      fs.mkdirSync(globalPlanDir, { recursive: true })
+      fs.mkdirSync(xdgData, { recursive: true })
 
-      // Allowed: .md in agy brain and .opencode/plans (existing and non-existing subdirs)
+      // Allowed: Antigravity CLI/App brain, project .opencode/plans & plan, global ~/.opencode/plan(s) & XDG data plans
+      for (const allowedPath of [
+        path.join(brainConv, "implementation_plan.md"),
+        path.join(appBrain, "walkthrough.md"),
+        path.join(plansDir, "sub", "plan.MD"),
+        path.join(cwd, ".opencode", "plan", "roadmap.md"),
+        path.join(globalPlanDir, "opencode-sidecar.md"),
+        path.join(home, ".opencode", "plans", "global-plan.md"),
+        path.join(home, ".local", "share", "opencode", "plans", "default-xdg.md"),
+      ]) {
+        expect(
+          isAllowedPlanArtifactWrite(
+            {
+              toolCallId: "ok",
+              name: "write_file",
+              kind: "edit",
+              rawInput: { Path: allowedPath },
+            },
+            cwd,
+            agyDir,
+            {},
+            home,
+          ),
+        ).toBe(true)
+      }
+
+      // Allowed: custom XDG_DATA_HOME/opencode/plans/
       expect(
         isAllowedPlanArtifactWrite(
           {
-            toolCallId: "1",
+            toolCallId: "xdg",
             name: "write_file",
             kind: "edit",
-            rawInput: { Path: path.join(brainConv, "implementation_plan.md") },
+            rawInput: { Path: path.join(xdgData, "opencode", "plans", "custom.md") },
           },
           cwd,
           agyDir,
-        ),
-      ).toBe(true)
-      expect(
-        isAllowedPlanArtifactWrite(
-          {
-            toolCallId: "2",
-            name: "edit_file",
-            kind: "edit",
-            rawInput: { Path: path.join(plansDir, "sub", "plan.MD") },
-          },
-          cwd,
-          agyDir,
+          { XDG_DATA_HOME: xdgData },
+          home,
         ),
       ).toBe(true)
 
@@ -676,6 +699,8 @@ describe("OpenCode Plan/Build mode synchronization", () => {
           },
           cwd,
           agyDir,
+          {},
+          home,
         ),
       ).toBe(false)
       expect(
@@ -688,6 +713,8 @@ describe("OpenCode Plan/Build mode synchronization", () => {
           },
           cwd,
           agyDir,
+          {},
+          home,
         ),
       ).toBe(false)
 
@@ -702,6 +729,8 @@ describe("OpenCode Plan/Build mode synchronization", () => {
           },
           cwd,
           agyDir,
+          {},
+          home,
         ),
       ).toBe(false)
       expect(
@@ -714,6 +743,8 @@ describe("OpenCode Plan/Build mode synchronization", () => {
           },
           cwd,
           agyDir,
+          {},
+          home,
         ),
       ).toBe(false)
       expect(
@@ -726,6 +757,8 @@ describe("OpenCode Plan/Build mode synchronization", () => {
           },
           cwd,
           agyDir,
+          {},
+          home,
         ),
       ).toBe(false)
 
@@ -744,6 +777,8 @@ describe("OpenCode Plan/Build mode synchronization", () => {
           },
           cwd,
           agyDir,
+          {},
+          home,
         ),
       ).toBe(false)
 
@@ -760,6 +795,8 @@ describe("OpenCode Plan/Build mode synchronization", () => {
           },
           cwd,
           agyDir,
+          {},
+          home,
         ),
       ).toBe(false)
 
@@ -777,6 +814,8 @@ describe("OpenCode Plan/Build mode synchronization", () => {
           },
           cwd,
           agyDir,
+          {},
+          home,
         ),
       ).toBe(false)
 

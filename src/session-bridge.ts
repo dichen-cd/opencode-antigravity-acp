@@ -1,5 +1,6 @@
 import crypto from "node:crypto"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import type {
   LanguageModelV3,
@@ -189,14 +190,19 @@ function safeAllowedSubdir(parentDir: string, ...segments: string[]): string | u
 
 /**
  * Narrow Plan-mode allowlist (Option 2): permits `.md` file writes/edits ONLY
- * strictly inside `agy`'s artifact brain directory (`~/.gemini/antigravity-cli/brain/`)
- * or OpenCode's workspace plan directory (`<cwd>/.opencode/plans/`).
+ * strictly inside verified Antigravity and OpenCode plan/artifact directories:
+ * - Antigravity: `<agyDir>/brain/`, `~/.gemini/antigravity/brain/`, `~/.gemini/antigravity-insiders/brain/`
+ * - OpenCode project: `<cwd>/.opencode/plans/`, `<cwd>/.opencode/plan/`
+ * - OpenCode global: `$XDG_DATA_HOME/opencode/plans/` (`~/.local/share/opencode/plans/`),
+ *   `~/.opencode/plan/`, `~/.opencode/plans/`
  * Rejects path traversal, symlinks, non-`.md` files, shell commands, and workspace files.
  */
 export function isAllowedPlanArtifactWrite(
   toolCall: AcpPermissionRequestParams["toolCall"] | undefined,
   cwd: string,
   agyDir: string = defaultAgyDataDir(),
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir(),
 ): boolean {
   if (!toolCall) return false
   const kind = toolCall.kind?.trim().toLowerCase()
@@ -211,9 +217,23 @@ export function isAllowedPlanArtifactWrite(
   const rawPaths = extractWriteTargetPaths(toolCall)
   if (rawPaths.length === 0) return false
 
+  const xdgDataHome = env.XDG_DATA_HOME?.trim()
+  const openCodeDataRoot = xdgDataHome
+    ? safeAllowedSubdir(xdgDataHome, "opencode", "plans")
+    : safeAllowedSubdir(homeDir, ".local", "share", "opencode", "plans")
+
   const allowedRoots = [
+    // Antigravity CLI & Desktop/Insiders artifact brain directories
     safeAllowedSubdir(agyDir, "brain"),
+    safeAllowedSubdir(homeDir, ".gemini", "antigravity", "brain"),
+    safeAllowedSubdir(homeDir, ".gemini", "antigravity-insiders", "brain"),
+    // OpenCode workspace plan directories
     cwd ? safeAllowedSubdir(cwd, ".opencode", "plans") : undefined,
+    cwd ? safeAllowedSubdir(cwd, ".opencode", "plan") : undefined,
+    // OpenCode global plan directories
+    openCodeDataRoot,
+    safeAllowedSubdir(homeDir, ".opencode", "plan"),
+    safeAllowedSubdir(homeDir, ".opencode", "plans"),
   ].filter((r): r is string => Boolean(r))
   if (allowedRoots.length === 0) return false
 
