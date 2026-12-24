@@ -54,6 +54,16 @@ const OPENCODE_QUESTION_TOOL = "question"
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
+/**
+ * Computes the effective ACP mode for a turn: OpenCode's `plan` agent always
+ * overrides the session's configured approval mode to `"plan"`, while switching
+ * back to `build` (or any other agent) restores the user's configured `mode`.
+ */
+export function effectiveAcpMode(mode: AcpMode, agent?: string): AcpMode {
+  if (agent?.trim().toLowerCase() === "plan") return "plan"
+  return mode
+}
+
 class PluginDisposedError extends Error {
   constructor() {
     super("Antigravity ACP plugin instance was disposed")
@@ -171,6 +181,8 @@ interface BridgeSession {
   proc?: AcpProcess
   lastModelId?: string
   lastModeApplied?: AcpMode
+  /** OpenCode agent reported on the latest turn (`x-opencode-agent`, e.g. "plan" or "build"). */
+  activeAgent?: string
   lastError: string | null
   lastTitleSent?: string
   /** Local fallback title set by the `title` hook; replaceable once `agy acp` sends a real title. */
@@ -819,6 +831,9 @@ export class SessionBridgeManager {
       .sort()
       .join("\0")
     const prev = s.contextSnapshot
+    if (input.agent?.trim()) {
+      s.activeAgent = input.agent.trim()
+    }
     if (
       prev &&
       prev.systemText === input.systemText &&
@@ -1014,13 +1029,24 @@ export class SessionBridgeManager {
     }
   }
 
+  private resolveAgentForSession(s: BridgeSession, headerAgent?: string): string {
+    const fromHeader = headerAgent?.trim()
+    if (fromHeader) return fromHeader
+    const fromActive = s.activeAgent?.trim()
+    if (fromActive) return fromActive
+    const fromSnap = s.contextSnapshot?.agent?.trim()
+    if (fromSnap) return fromSnap
+    return "build"
+  }
+
   async setMode(sessionID: string, mode: AcpMode): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
     s.mode = mode
+    const effective = effectiveAcpMode(s.mode, this.resolveAgentForSession(s))
     if (s.proc && !s.proc.isClosed && s.acpSessionId) {
       try {
-        await s.proc.setMode(s.acpSessionId, mode)
-        s.lastModeApplied = mode
+        await s.proc.setMode(s.acpSessionId, effective)
+        s.lastModeApplied = effective
       } catch (err) {
         s.lastError = err instanceof Error ? err.message : String(err)
       }
@@ -1097,6 +1123,7 @@ export class SessionBridgeManager {
         s.acpToolsSignature = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
+        s.activeAgent = undefined
         s.lastTitleSent = undefined
         s.titleUpdating = undefined
         s.lastError = null
@@ -1230,6 +1257,7 @@ export class SessionBridgeManager {
         s.acpToolsSignature = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
+        s.activeAgent = undefined
         s.lastTitleSent = undefined
         s.titleUpdating = undefined
         s.lastError = null
@@ -1565,9 +1593,12 @@ export class SessionBridgeManager {
             s.lastModelId = undefined
             s.lastModeApplied = undefined
             s.lastError = null
-            if (s.mode !== "default") {
-              await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
-              s.lastModeApplied = s.mode
+            const initialMode = effectiveAcpMode(s.mode, this.resolveAgentForSession(s))
+            if (initialMode !== "default") {
+              await proc.setMode(s.acpSessionId, initialMode).catch(() => {})
+              s.lastModeApplied = initialMode
+            } else {
+              s.lastModeApplied = "default"
             }
             await this.runStorageSet(s.sessionID, s.acpSessionId)
             this.notifyChanged(s.sessionID)
@@ -1785,9 +1816,12 @@ export class SessionBridgeManager {
           }
         }
 
-        if (s.mode !== "default") {
-          await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
-          s.lastModeApplied = s.mode
+        const initialMode = effectiveAcpMode(s.mode, this.resolveAgentForSession(s))
+        if (initialMode !== "default") {
+          await proc.setMode(s.acpSessionId, initialMode).catch(() => {})
+          s.lastModeApplied = initialMode
+        } else {
+          s.lastModeApplied = "default"
         }
         if (this.disposed) throw new PluginDisposedError()
       } catch (err) {
@@ -1920,7 +1954,9 @@ export class SessionBridgeManager {
         : { outcome: "cancelled" }
     }
 
-    if (s.mode === "auto") {
+    const agent = this.resolveAgentForSession(s)
+    const activeMode = effectiveAcpMode(s.mode, agent)
+    if (activeMode === "auto") {
       return allowOpt
         ? { outcome: "selected", optionId: allowOpt.optionId }
         : { outcome: "cancelled" }
@@ -1939,7 +1975,7 @@ export class SessionBridgeManager {
       await Effect.runPromise(
         this.ctx.permission.assert({
           sessionID: s.sessionID as any,
-          agent: (s.contextSnapshot?.agent ?? "build") as any,
+          agent: agent as any,
           action: `antigravity.${params.toolCall?.kind ?? toolName}`,
           resources,
           metadata: {
@@ -2696,6 +2732,7 @@ export class SessionBridgeManager {
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
         const reqKind = String(hdrs["x-opencode-request-kind"] ?? "primary")
+        const headerAgent = String(hdrs["x-opencode-agent"] ?? "").trim() || undefined
         const s = bridge.getOrCreateSession(sessionID)
 
         // Auxiliary requests (generate, compaction, title) must never interrupt or take over an active turn.
@@ -2953,9 +2990,12 @@ export class SessionBridgeManager {
         if (freshSession) s.pendingFreshHandoff = true
         let ensuredGeneration = s.startGeneration
 
-        // Apply model + thinking level target
+        // Apply model + thinking level target and sync OpenCode Plan/Build mode
+        const turnAgent = bridge.resolveAgentForSession(s, headerAgent)
+        s.activeAgent = turnAgent
+        const targetMode = effectiveAcpMode(s.mode, turnAgent)
         const target = resolveAcpModelTarget(bridge.catalog, modelID, variant)
-        const applyModelTarget = async (): Promise<void> => {
+        const applyModelAndModeTarget = async (): Promise<void> => {
           if (s.lastModelId !== target.acpModelId) {
             try {
               await proc.setModel(acpSessionId, target.acpModelId)
@@ -2970,8 +3010,17 @@ export class SessionBridgeManager {
             }
             s.lastModelId = target.acpModelId
           }
+          const currentMode = s.lastModeApplied ?? "default"
+          if (currentMode !== targetMode) {
+            try {
+              await proc.setMode(acpSessionId, targetMode)
+              s.lastModeApplied = targetMode
+            } catch (err) {
+              s.lastError = err instanceof Error ? err.message : String(err)
+            }
+          }
         }
-        await applyModelTarget()
+        await applyModelAndModeTarget()
         assertAuxiliaryIdle()
 
         // A resetSession landing during setModel disposes `proc` and clears the
@@ -2999,7 +3048,7 @@ export class SessionBridgeManager {
           freshSession = freshSession || retry.freshSession
           if (retry.freshSession) s.pendingFreshHandoff = true
           ensuredGeneration = s.startGeneration
-          await applyModelTarget()
+          await applyModelAndModeTarget()
           if (isStaleInstall()) {
             throw new StaleAcpStartError()
           }

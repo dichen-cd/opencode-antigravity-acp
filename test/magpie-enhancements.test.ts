@@ -1,22 +1,27 @@
 import { describe, expect, test } from "bun:test"
+import { Effect } from "effect"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { buildAgySpawnEnv } from "../src/acp-client.js"
+import { buildAgySpawnEnv, type AcpProcess, type AcpProcessOptions } from "../src/acp-client.js"
 import { cleanupSessionAttachments } from "../src/attachments.js"
 import {
   classifyUpstreamError,
   extractVerificationLink,
   parseQuotaResetMs,
 } from "../src/error-diagnostics.js"
-import { HistoryGc, resolveHistoryTtlMs } from "../src/history-gc.js"
+import { DEFAULT_HISTORY_TTL_MS, HistoryGc, resolveHistoryTtlMs } from "../src/history-gc.js"
 import {
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
 } from "../src/history-sanitizer.js"
 import { normalizeMcpInputSchema } from "../src/mcp-relay.js"
 import { isRe2SafePattern, translateEcmaUnicodeToRe2 } from "../src/mcp-schema.js"
-import { sanitizeMcpToolName } from "../src/session-bridge.js"
+import {
+  SessionBridgeManager,
+  effectiveAcpMode,
+  sanitizeMcpToolName,
+} from "../src/session-bridge.js"
 
 describe("buildAgySpawnEnv auto-update guard (#4)", () => {
   test("sets AGY_CLI_DISABLE_AUTO_UPDATE=true by default and preserves explicit overrides", () => {
@@ -367,10 +372,175 @@ describe("Plugin-owned session disk GC (#7)", () => {
       expect(await gc.removeOwnedSession("owned-held")).toBe("removed")
       expect(fs.existsSync(path.join(convDir, "owned-held.db"))).toBe(false)
 
-      // TTL=0 disables GC
+      // Default TTL is 30 days; TTL=0 disables GC
+      expect(DEFAULT_HISTORY_TTL_MS).toBe(30 * 24 * 60 * 60 * 1000)
+      expect(resolveHistoryTtlMs(undefined, {})).toBe(30 * 24 * 60 * 60 * 1000)
       expect(resolveHistoryTtlMs(undefined, { ANTIGRAVITY_ACP_HISTORY_TTL_MS: "0" })).toBe(0)
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("OpenCode Plan/Build mode synchronization", () => {
+  test("effectiveAcpMode overrides to plan for OpenCode plan agent and restores configured mode otherwise", () => {
+    expect(effectiveAcpMode("auto", "plan")).toBe("plan")
+    expect(effectiveAcpMode("accept-edits", "Plan")).toBe("plan")
+    expect(effectiveAcpMode("default", "plan")).toBe("plan")
+    expect(effectiveAcpMode("auto", "build")).toBe("auto")
+    expect(effectiveAcpMode("accept-edits", "build")).toBe("accept-edits")
+    expect(effectiveAcpMode("plan", "build")).toBe("plan")
+    expect(effectiveAcpMode("default", undefined)).toBe("default")
+  })
+
+  test("syncs proc.setMode across Build <-> Plan switches and delegates Plan permissions to OpenCode (2B)", async () => {
+    const modeCalls: string[] = []
+    const permAssertions: Array<{ agent: string; action: string }> = []
+    let denyPermissions = false
+    let permissionHandler: AcpProcessOptions["onPermissionRequest"]
+    let updateHandler: AcpProcessOptions["onUpdate"]
+    let permissionOutcome: any
+
+    const fakeProc = {
+      isClosed: false,
+      async initialize() {
+        return { protocolVersion: 1 }
+      },
+      async authenticate() {
+        return {}
+      },
+      async newSession() {
+        return { sessionId: "acp-plan-sync" }
+      },
+      async resumeSession(p: { sessionId: string }) {
+        return { sessionId: p.sessionId }
+      },
+      async setModel() {
+        return {}
+      },
+      async setMode(_sid: string, modeId: string) {
+        modeCalls.push(modeId)
+        return {}
+      },
+      async setConfigOption() {
+        return {}
+      },
+      async prompt(sid: string) {
+        if (permissionHandler) {
+          permissionOutcome = await permissionHandler({
+            sessionId: sid,
+            toolCall: { toolCallId: "tc-1", name: "edit_file", kind: "edit", title: "Edit file" },
+            options: [
+              { optionId: "allow_once", kind: "allow_once" },
+              { optionId: "reject_once", kind: "reject_once" },
+            ],
+          })
+        }
+        updateHandler?.(sid, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "done" },
+        })
+        return { stopReason: "end_turn" }
+      },
+      notifyCancel() {},
+      async cancel() {
+        return true
+      },
+      async closeSession() {
+        return {}
+      },
+      killImmediate() {},
+      async dispose() {},
+    } as unknown as AcpProcess
+
+    const store = new Map<string, string>()
+    const ctx = {
+      storage: {
+        get: (k: string) => Effect.sync(() => store.get(k) ?? null),
+        set: (k: string, v: string) => Effect.sync(() => { store.set(k, v) }),
+        remove: (k: string) => Effect.sync(() => { store.delete(k) }),
+      },
+      session: {
+        get: () => Effect.succeed(undefined),
+        update: () => Effect.void,
+      },
+      permission: {
+        assert: (req: any) =>
+          Effect.tryPromise(async () => {
+            permAssertions.push({ agent: req.agent, action: req.action })
+            if (denyPermissions) throw new Error("Denied by OpenCode plan policy")
+          }),
+      },
+    } as any
+
+    const bridge = new SessionBridgeManager(ctx, "/tmp", undefined, {
+      createProc: (opts) => {
+        permissionHandler = opts.onPermissionRequest
+        updateHandler = opts.onUpdate
+        return fakeProc
+      },
+    })
+
+    const drain = async (stream: ReadableStream<any>) => {
+      const reader = stream.getReader()
+      while (!(await reader.read()).done) {}
+    }
+
+    try {
+      const lm = bridge.createLanguageModel("gemini-3-flash")
+      const userPrompt = [{ role: "user", content: [{ type: "text", text: "hi" }] }] as any
+
+      // Turn 1: Build mode (default s.mode === "auto") -> auto-approves without calling ctx.permission.assert
+      await drain(
+        (await lm.doStream({
+          prompt: userPrompt,
+          headers: { "x-opencode-session-id": "ses-plan", "x-opencode-agent": "build" },
+        } as any)).stream,
+      )
+      expect(modeCalls).toEqual(["auto"])
+      expect(permAssertions.length).toBe(0)
+      expect(permissionOutcome).toEqual({ outcome: "selected", optionId: "allow_once" })
+
+      // Turn 2: Switch to OpenCode Plan mode -> syncs proc.setMode("plan") and delegates permission to OpenCode (2B)
+      denyPermissions = true
+      await drain(
+        (await lm.doStream({
+          prompt: userPrompt,
+          headers: { "x-opencode-session-id": "ses-plan", "x-opencode-agent": "plan" },
+        } as any)).stream,
+      )
+      expect(modeCalls).toEqual(["auto", "plan"])
+      expect(permAssertions).toEqual([{ agent: "plan", action: "antigravity.edit" }])
+      expect(permissionOutcome).toEqual({ outcome: "selected", optionId: "reject_once" })
+
+      // Turn 3: Switch back to OpenCode Build mode -> restores proc.setMode("auto") and auto-approves again
+      await drain(
+        (await lm.doStream({
+          prompt: userPrompt,
+          headers: { "x-opencode-session-id": "ses-plan", "x-opencode-agent": "build" },
+        } as any)).stream,
+      )
+      expect(modeCalls).toEqual(["auto", "plan", "auto"])
+      expect(permAssertions.length).toBe(1)
+      expect(permissionOutcome).toEqual({ outcome: "selected", optionId: "allow_once" })
+
+      // Turn 4: Configure ACP popover to "default" (Ask), switch Plan -> Build -> must restore "default" explicitly
+      await bridge.setMode("ses-plan", "default")
+      await drain(
+        (await lm.doStream({
+          prompt: userPrompt,
+          headers: { "x-opencode-session-id": "ses-plan", "x-opencode-agent": "plan" },
+        } as any)).stream,
+      )
+      await drain(
+        (await lm.doStream({
+          prompt: userPrompt,
+          headers: { "x-opencode-session-id": "ses-plan", "x-opencode-agent": "build" },
+        } as any)).stream,
+      )
+      expect(modeCalls).toEqual(["auto", "plan", "auto", "default", "plan", "default"])
+    } finally {
+      await bridge.disposeAll()
     }
   })
 })

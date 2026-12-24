@@ -19,7 +19,7 @@ import path from "node:path"
  */
 
 export const HISTORY_TTL_ENV = "ANTIGRAVITY_ACP_HISTORY_TTL_MS"
-export const DEFAULT_HISTORY_TTL_MS = 7 * 24 * 60 * 60 * 1000 // 7 days
+export const DEFAULT_HISTORY_TTL_MS = 30 * 24 * 60 * 60 * 1000 // 30 days
 const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000 // At most once per 6h
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 
