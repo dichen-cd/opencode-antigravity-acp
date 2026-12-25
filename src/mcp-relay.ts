@@ -16,6 +16,7 @@ export interface McpCallToolResult {
 
 export interface McpRelayHandlers {
   readonly getTools: (sessionID: string) => McpToolDescriptor[]
+  readonly getInstructions?: (sessionID: string) => string | undefined
   readonly callTool: (
     sessionID: string,
     toolName: string,
@@ -225,6 +226,9 @@ export class McpRelayServer {
       if (method === "server/discover" || method === "ping") {
         result = {}
       } else if (method === "initialize") {
+        const baseInstructions =
+          "OpenCode Code Mode & workspace tool relay. Use `execute` to run JavaScript in OpenCode Code Mode (`tools.<namespace>.<tool>(...)` and `search(...)` for hidden MCP/workspace namespaces), and `subagent` to launch OpenCode subagents (agents: `explore`, `general`, `build`, `plan`; optional `model` as `<provider>/<modelID>`)."
+        const extraInstructions = this.handlers.getInstructions?.(sessionID)?.trim()
         result = {
           protocolVersion: params.protocolVersion ?? "2025-03-26",
           capabilities: { tools: { listChanged: true } },
@@ -233,8 +237,9 @@ export class McpRelayServer {
             title: "OpenCode Code Mode & Tool Relay",
             version: "0.2.2",
           },
-          instructions:
-            "OpenCode Code Mode & workspace tool relay. Use `execute` to run JavaScript in OpenCode Code Mode (`tools.<namespace>.<tool>(...)` and `search(...)` for hidden MCP/workspace namespaces), and `subagent` to launch OpenCode subagents (agents: `explore`, `general`, `build`, `plan`; optional `model` as `<provider>/<modelID>`).",
+          instructions: extraInstructions
+            ? `${baseInstructions}\n\n${extraInstructions}`
+            : baseInstructions,
         }
       } else if (method === "tools/list") {
         const tools = this.handlers.getTools(sessionID).map((t) => ({

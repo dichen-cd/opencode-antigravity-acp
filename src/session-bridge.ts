@@ -20,6 +20,7 @@ import {
   hasLiveModelCatalog,
   isStructuredQuotaError,
   resolveAcpModelTarget,
+  type AcpContentBlock,
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
   type AcpElicitationResponse,
@@ -32,6 +33,12 @@ import {
 import { cleanupSessionAttachments } from "./attachments.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import { classifyUpstreamError } from "./error-diagnostics.js"
+import {
+  buildContextHashMap,
+  formatDeltaBridgedContext,
+  formatFullBridgedContext,
+  type BridgedContextSnapshot,
+} from "./context-bridge.js"
 import { HistoryGc, defaultAgyDataDir } from "./history-gc.js"
 import {
   ACP_PROVIDER_ID,
@@ -58,7 +65,7 @@ const OPENCODE_QUESTION_TOOL = "question"
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
 export const PLAN_MODE_HINT =
-  "[OpenCode Plan Mode] OpenCode is currently in Plan mode. Do not modify workspace files or run mutating commands; only research, discuss, and plan (writing .md plans inside your artifact directory or .opencode/plans/ is allowed) until the user switches back to Build mode.\n\n"
+  "[OpenCode Plan Mode] OpenCode is currently in Plan mode. Do not modify workspace files or run mutating commands; only research, discuss, and plan until the user switches back to Build mode. Output your plan directly in your final response instead of creating or updating plan/artifact files unless the user explicitly asks you to write a plan file (when explicitly requested, only .md files inside your artifact directory or .opencode/plans/ are allowed).\n\n"
 
 export const BUILD_MODE_HINT =
   "[OpenCode Build Mode] OpenCode switched back to Build mode. Editing workspace files and running commands are now allowed.\n\n"
@@ -395,6 +402,7 @@ function isOpenCodeRelayTool(name: string, input: unknown): boolean {
 
 export interface SessionContextSnapshot {
   readonly systemText: string
+  readonly bridgedContext?: BridgedContextSnapshot
   readonly agent: string
   readonly toolSignature: string
   readonly tools: Record<string, { readonly description: string; readonly input: any }>
@@ -494,6 +502,10 @@ interface BridgeSession {
   pendingFreshHandoff?: boolean
   /** Warming can create a session before its first prompt is dispatched. */
   pendingPreambleSessionId?: string
+  /** ACP session ID that has already received the full bridged OpenCode context. */
+  deliveredContextSessionId?: string
+  /** Last delivered section key -> sha256 hash map on `deliveredContextSessionId`. */
+  deliveredContextHashes?: Record<string, string>
   /**
    * Settles when the latest `proc.prompt()` so a follow-up turn can wait for a
    * cancelled prompt to settle server-side before sending a new prompt on
@@ -525,6 +537,7 @@ interface WarmSpare {
 
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const PREAMBLE_STORAGE_KEY_PREFIX = "antigravity-acp:preamble:"
+const CONTEXT_BRIDGE_STORAGE_KEY_PREFIX = "antigravity-acp:ctx-bridge:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
 const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
 // OpenCode's placeholder title: absent, or exactly "New session - <ISO time>" / "Child session - <ISO time>".
@@ -863,6 +876,11 @@ export class SessionBridgeManager {
         const s = this.sessions.get(sessionID)
         return s?.contextSnapshot?.mcpDescriptors ?? []
       },
+      getInstructions: (sessionID) => {
+        const namespaces = this.sessions.get(sessionID)?.contextSnapshot?.bridgedContext?.codeModeNamespaces
+        if (!namespaces || namespaces.length === 0) return undefined
+        return `Available Code Mode namespaces in \`execute\`: ${namespaces.join(", ")}. Call \`search({ namespace })\` inside \`execute\` to inspect tool signatures.`
+      },
       callTool: (sessionID, toolName, args, signal) =>
         this.handleIncomingMcpCall(sessionID, toolName, args, signal),
     })
@@ -1096,6 +1114,7 @@ export class SessionBridgeManager {
     sessionID: string,
     input: {
       readonly systemText: string
+      readonly bridgedContext?: BridgedContextSnapshot
       readonly agent: string
       readonly tools: Record<string, { readonly description: string; readonly input: any }>
     },
@@ -1123,6 +1142,7 @@ export class SessionBridgeManager {
     if (
       prev &&
       prev.systemText === input.systemText &&
+      (prev.bridgedContext?.combinedHash ?? "") === (input.bridgedContext?.combinedHash ?? "") &&
       prev.agent === input.agent &&
       prev.toolSignature === toolSignature
     ) {
@@ -1133,6 +1153,7 @@ export class SessionBridgeManager {
       : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
     s.contextSnapshot = {
       systemText: input.systemText,
+      bridgedContext: input.bridgedContext,
       agent: input.agent,
       toolSignature,
       tools: input.tools,
@@ -1416,6 +1437,8 @@ export class SessionBridgeManager {
         s.lastError = null
         s.pendingFreshHandoff = undefined
         s.pendingPreambleSessionId = undefined
+        s.deliveredContextSessionId = undefined
+        s.deliveredContextHashes = undefined
         s.settlingPrompt = undefined
         s.lastContextUsed = undefined
         this.untrackWarmedIdle(sessionID)
@@ -1551,6 +1574,8 @@ export class SessionBridgeManager {
         s.lastError = null
         s.pendingFreshHandoff = undefined
         s.pendingPreambleSessionId = undefined
+        s.deliveredContextSessionId = undefined
+        s.deliveredContextHashes = undefined
         s.settlingPrompt = undefined
         s.lastContextUsed = undefined
         this.untrackWarmedIdle(sessionID)
@@ -1790,6 +1815,48 @@ export class SessionBridgeManager {
     try {
       await Effect.runPromise(this.ctx.storage.remove(`${PREAMBLE_STORAGE_KEY_PREFIX}${sessionID}`))
     } catch {}
+    try {
+      await Effect.runPromise(
+        this.ctx.storage.remove(`${CONTEXT_BRIDGE_STORAGE_KEY_PREFIX}${sessionID}`),
+      )
+    } catch {}
+  }
+
+  private async runContextBridgeGet(
+    sessionID: string,
+  ): Promise<{ readonly acpSessionId: string; readonly hashes: Record<string, string> } | undefined> {
+    try {
+      const val = await Effect.runPromise(
+        this.ctx.storage.get(`${CONTEXT_BRIDGE_STORAGE_KEY_PREFIX}${sessionID}`),
+      )
+      if (!val || typeof val !== "object") return undefined
+      const rec = val as { readonly acpSessionId?: unknown; readonly hashes?: unknown }
+      if (typeof rec.acpSessionId !== "string" || rec.acpSessionId.length === 0) return undefined
+      const hashes: Record<string, string> = {}
+      if (rec.hashes && typeof rec.hashes === "object") {
+        for (const [k, v] of Object.entries(rec.hashes as Record<string, unknown>)) {
+          if (typeof v === "string") hashes[k] = v
+        }
+      }
+      return { acpSessionId: rec.acpSessionId, hashes }
+    } catch {
+      return undefined
+    }
+  }
+
+  private async runContextBridgeSet(
+    sessionID: string,
+    acpSessionId: string,
+    hashes: Record<string, string>,
+  ): Promise<void> {
+    try {
+      await Effect.runPromise(
+        this.ctx.storage.set(`${CONTEXT_BRIDGE_STORAGE_KEY_PREFIX}${sessionID}`, {
+          acpSessionId,
+          hashes,
+        }),
+      )
+    } catch {}
   }
 
   private async runPreambleDeliveredGet(sessionID: string): Promise<string | undefined> {
@@ -1877,6 +1944,8 @@ export class SessionBridgeManager {
             s.acpSessionId = String(res.sessionId)
             void this.historyGc.recordSession(s.acpSessionId).catch(() => {})
             s.pendingPreambleSessionId = s.acpSessionId
+            s.deliveredContextSessionId = undefined
+            s.deliveredContextHashes = undefined
             s.acpToolsSignature = acpToolsSignatureFor(s)
             s.lastModelId = undefined
             s.lastModeApplied = undefined
@@ -2050,6 +2119,9 @@ export class SessionBridgeManager {
         const deliveredPreambleId = freshSession
           ? undefined
           : await this.runPreambleDeliveredGet(s.sessionID)
+        const deliveredContextRecord = freshSession
+          ? undefined
+          : await this.runContextBridgeGet(s.sessionID)
         if (this.disposed) throw new PluginDisposedError()
         // Mode flipped (or session reset) while this start was in flight:
         // let the catch block dispose the stale proc without installing it.
@@ -2075,6 +2147,13 @@ export class SessionBridgeManager {
         } else {
           s.pendingPreambleSessionId =
             freshSession || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
+        }
+        if (!freshSession && deliveredContextRecord?.acpSessionId === s.acpSessionId) {
+          s.deliveredContextSessionId = s.acpSessionId
+          s.deliveredContextHashes = { ...deliveredContextRecord.hashes }
+        } else {
+          s.deliveredContextSessionId = undefined
+          s.deliveredContextHashes = undefined
         }
         s.acpToolsSignature = acpToolsSignatureFor(s)
         s.lastError = null
@@ -3395,6 +3474,37 @@ export class SessionBridgeManager {
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
           if (options.abortSignal?.aborted) return
           s.pendingFreshHandoff = undefined
+          const prefixBlocks: AcpContentBlock[] = []
+          // Selective OpenCode context bridge (primary turns only): deliver full
+          // `<opencode_workspace_context>` once per ACP session and compact
+          // `<opencode_context_update>` deltas only when bridged sections change.
+          const prevDeliveredContextSessionId = s.deliveredContextSessionId
+          const prevDeliveredContextHashes = s.deliveredContextHashes
+            ? { ...s.deliveredContextHashes }
+            : undefined
+          let updatedContextBridge = false
+          let nextContextHashes: Record<string, string> | undefined
+          if (reqKind === "primary") {
+            const bridgedSnapshot = s.contextSnapshot?.bridgedContext
+            if (bridgedSnapshot) {
+              const isFirstDelivery = s.deliveredContextSessionId !== acpSessionId
+              const bridgedText = isFirstDelivery
+                ? formatFullBridgedContext(bridgedSnapshot)
+                : formatDeltaBridgedContext(bridgedSnapshot, s.deliveredContextHashes ?? {})
+              if (bridgedText !== undefined) {
+                prefixBlocks.push({ type: "text", text: bridgedText })
+                nextContextHashes = buildContextHashMap(bridgedSnapshot)
+                s.deliveredContextSessionId = acpSessionId
+                s.deliveredContextHashes = nextContextHashes
+                updatedContextBridge = true
+              } else if (isFirstDelivery && bridgedSnapshot.sections.length === 0) {
+                nextContextHashes = {}
+                s.deliveredContextSessionId = acpSessionId
+                s.deliveredContextHashes = nextContextHashes
+                updatedContextBridge = true
+              }
+            }
+          }
           // Consumed here but persisted only after the prompt settles
           // successfully: a failed first prompt retries with the preamble.
           let consumedPreambleSessionId: string | undefined
@@ -3402,26 +3512,26 @@ export class SessionBridgeManager {
             consumedPreambleSessionId = acpSessionId
             s.pendingPreambleSessionId = undefined
             const preamble = bridge.readPreamble(s.sessionID, s.cwd)
-            if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
+            if (preamble !== undefined) prefixBlocks.push({ type: "text", text: preamble })
           }
           const prevHintedMode = s.lastHintedMode
           let updatedHintedMode = false
           if (reqKind === "primary") {
             const isPlan = targetMode === "plan"
-            const hasExplicitPlanSlash = promptBlocks.some(
-              (b) => b.type === "text" && /^\s*\/plan\b/i.test(b.text),
-            )
             if (isPlan) {
-              if (!hasExplicitPlanSlash && s.lastHintedMode !== "plan") {
-                promptBlocks.unshift({ type: "text", text: PLAN_MODE_HINT })
+              if (s.lastHintedMode !== "plan") {
+                prefixBlocks.push({ type: "text", text: PLAN_MODE_HINT })
               }
               s.lastHintedMode = "plan"
               updatedHintedMode = true
             } else if (s.lastHintedMode === "plan") {
-              promptBlocks.unshift({ type: "text", text: BUILD_MODE_HINT })
+              prefixBlocks.push({ type: "text", text: BUILD_MODE_HINT })
               s.lastHintedMode = "build"
               updatedHintedMode = true
             }
+          }
+          if (prefixBlocks.length > 0) {
+            promptBlocks.unshift(...prefixBlocks)
           }
           const pending = proc.prompt(acpSessionId, promptBlocks)
           // Track the in-flight prompt so a follow-up turn waits for a
@@ -3443,6 +3553,9 @@ export class SessionBridgeManager {
                 // Fire-and-forget like before: settling has happened, and an
                 // await here would delay turn teardown by storage round-trips.
                 void bridge.runPreambleDeliveredSet(s.sessionID, consumedPreambleSessionId)
+              }
+              if (updatedContextBridge && nextContextHashes !== undefined) {
+                void bridge.runContextBridgeSet(s.sessionID, acpSessionId, nextContextHashes)
               }
               turn.promptSettled = true
               turn.promptResult = res
@@ -3475,6 +3588,10 @@ export class SessionBridgeManager {
                 // The first prompt never settled on a live session: re-arm so
                 // the retry still carries the preamble.
                 s.pendingPreambleSessionId = consumedPreambleSessionId
+              }
+              if (updatedContextBridge && s.acpSessionId === acpSessionId) {
+                s.deliveredContextSessionId = prevDeliveredContextSessionId
+                s.deliveredContextHashes = prevDeliveredContextHashes
               }
               if (updatedHintedMode && s.acpSessionId === acpSessionId) {
                 s.lastHintedMode = prevHintedMode

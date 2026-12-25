@@ -600,14 +600,16 @@ describe("OpenCode Plan/Build mode synchronization", () => {
         resources: ["/repo/foo.ts"],
       })
 
-      // Turn 6: Explicit /plan slash command skips redundant PLAN_MODE_HINT
+      // Turn 6: Explicit /plan slash command still receives PLAN_MODE_HINT on Build -> Plan transition
+      // so OpenCode's no-plan-file-unless-requested rule takes precedence over agy's /plan artifact macro
       await drain(
         (await lm.doStream({
           prompt: userPrompt("/plan design next step"),
           headers: { "x-opencode-session-id": "ses-plan", "x-opencode-agent": "plan" },
         } as any)).stream,
       )
-      expect(promptCalls[5].map((b) => b.text)).toEqual(["/plan design next step"])
+      expect(promptCalls[5].map((b) => b.text)).toEqual([PLAN_MODE_HINT, "/plan design next step"])
+      expect(PLAN_MODE_HINT).toContain("Output your plan directly in your final response")
 
       // Turn 7: Plan mode allows .md writes inside .opencode/plans/ while still denying workspace files
       nextToolCall = {

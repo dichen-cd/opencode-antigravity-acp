@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
+import { extractBridgedContext } from "./context-bridge.js"
 import {
   ACP_PROVIDER_ID,
   sanitizeForAcpModel,
@@ -136,17 +137,22 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
-      // Thin ACP: zero outer-harness prompt injection. Snapshot the live tool
-      // catalog for the Code Mode MCP relay (default), then always clear outer
-      // system instructions. `input.tools` is preserved in Code Mode so
+      // Thin ACP with selective context bridge: snapshot the live tool catalog
+      // plus only the three non-conflicting OpenCode context layers (AGENTS.md,
+      // summarized Code Mode/MCP guidance in Code Mode, and plugin api/* notices),
+      // then clear `input.system` so OpenCode's outer harness prompt is never
+      // forwarded via the AI SDK. `input.tools` is preserved in Code Mode so
       // `mcp_oc_*` round-trips are permitted, cleared (`{}`) in Pure ACP
       // opt-out (schemas are never injected either way).
       yield* ctx.session.hook("context", (input) =>
         Effect.sync(() => {
           if (input.model.providerID === ACP_PROVIDER_ID) {
             sanitizeForAcpModel(input.messages as any[])
+            const codeModeEnabled = bridge.getState(input.sessionID).codeModeEnabled
+            const bridgedContext = extractBridgedContext(input.system, { codeModeEnabled })
             bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
+              bridgedContext,
               agent: input.agent,
               tools: input.tools,
             })
@@ -156,7 +162,7 @@ export default Plugin.define({
             // so `mcp_oc_*` tool-call round-trips (e.g. `execute`) are permitted
             // (our `doStream` ignores `options.tools` and never injects schemas).
             // Pure ACP still keeps `question` so agy's ask_question can be answered.
-            if (!bridge.getState(input.sessionID).codeModeEnabled) {
+            if (!codeModeEnabled) {
               const question = input.tools.question
               input.tools = question ? { question } : {}
             }
