@@ -8,6 +8,7 @@ import {
   extractBridgedContext,
   formatDeltaBridgedContext,
   formatFullBridgedContext,
+  isBridgedContextPollutedTitle,
   summarizeCodeModeCatalog,
 } from "../src/context-bridge.js"
 import { ACP_PROVIDER_ID, UNSAFE_INTERNAL_SIGNATURE } from "../src/history-sanitizer.js"
@@ -238,6 +239,35 @@ describe("Selective OpenCode Context Bridge (unit)", () => {
       formatDeltaBridgedContext(snap, {}, { env: { ANTIGRAVITY_ACP_CONTEXT_BRIDGE: "off" } }),
     ).toBeUndefined()
   })
+
+  test("isBridgedContextPollutedTitle blocks context-hijacked titles while allowing genuine matching topics", () => {
+    const snap = extractBridgedContext(
+      makeSystemParts([
+        { key: "core/instructions", text: "# Notion context system\nAGENTS.md rules" },
+      ]),
+    )
+    expect(
+      isBridgedContextPollutedTitle(
+        "Configure Notion context system and AGENTS.md",
+        "Fix a macOS shortcut shell script error",
+        snap,
+      ),
+    ).toBe(true)
+    expect(
+      isBridgedContextPollutedTitle(
+        "Fix macOS Shortcut Shell Script Error",
+        "Fix a macOS shortcut shell script error",
+        snap,
+      ),
+    ).toBe(false)
+    expect(
+      isBridgedContextPollutedTitle(
+        "Update Notion context system in AGENTS.md",
+        "Please update my AGENTS.md Notion rules",
+        snap,
+      ),
+    ).toBe(false)
+  })
 })
 
 describe("Selective OpenCode Context Bridge (SessionBridgeManager integration)", () => {
@@ -331,20 +361,20 @@ describe("Selective OpenCode Context Bridge (SessionBridgeManager integration)",
         tools: {},
       })
 
-      // Turn 1: full context prepended
+      // Turn 1: full context appended AFTER user's message so agy's auto-titler sees the user's request first
       await send("ses-ctx-1", "hello turn 1")
       expect(prompts[0].texts).toHaveLength(2)
-      expect(prompts[0].texts[0]).toContain(BRIDGED_CONTEXT_OPEN_TAG)
-      expect(prompts[0].texts[0]).toContain("never publish release without ask")
-      expect(prompts[0].texts[0]).toContain("Notion context is stale")
-      expect(prompts[0].texts[1]).toBe("hello turn 1")
+      expect(prompts[0].texts[0]).toBe("hello turn 1")
+      expect(prompts[0].texts[1]).toContain(BRIDGED_CONTEXT_OPEN_TAG)
+      expect(prompts[0].texts[1]).toContain("never publish release without ask")
+      expect(prompts[0].texts[1]).toContain("Notion context is stale")
       expect(store.get("antigravity-acp:ctx-bridge:ses-ctx-1")).toBeDefined()
 
       // Turn 2: unchanged -> zero extra blocks
       await send("ses-ctx-1", "hello turn 2")
       expect(prompts[1].texts).toEqual(["hello turn 2"])
 
-      // Turn 3: api/notion-sync updates -> compact delta only
+      // Turn 3: api/notion-sync updates -> compact delta appended after user's message
       const snapV2 = extractBridgedContext(
         makeSystemParts([
           { key: "core/instructions", text: "Rule: never publish release without ask." },
@@ -360,10 +390,10 @@ describe("Selective OpenCode Context Bridge (SessionBridgeManager integration)",
       })
       await send("ses-ctx-1", "hello turn 3")
       expect(prompts[2].texts).toHaveLength(2)
-      expect(prompts[2].texts[0]).toContain(BRIDGED_CONTEXT_UPDATE_OPEN_TAG)
-      expect(prompts[2].texts[0]).toContain("Mention /save-context")
-      expect(prompts[2].texts[0]).not.toContain("never publish release without ask")
-      expect(prompts[2].texts[1]).toBe("hello turn 3")
+      expect(prompts[2].texts[0]).toBe("hello turn 3")
+      expect(prompts[2].texts[1]).toContain(BRIDGED_CONTEXT_UPDATE_OPEN_TAG)
+      expect(prompts[2].texts[1]).toContain("Mention /save-context")
+      expect(prompts[2].texts[1]).not.toContain("never publish release without ask")
 
       // Turn 4: unchanged after delta -> zero extra blocks
       await send("ses-ctx-1", "hello turn 4")
@@ -395,12 +425,13 @@ describe("Selective OpenCode Context Bridge (SessionBridgeManager integration)",
       })
 
       await send("ses-ctx-retry", "first attempt")
-      expect(prompts[0].texts[0]).toContain(BRIDGED_CONTEXT_OPEN_TAG)
+      expect(prompts[0].texts[0]).toBe("first attempt")
+      expect(prompts[0].texts[1]).toContain(BRIDGED_CONTEXT_OPEN_TAG)
 
       // Retry after transient error must still deliver full context
       await send("ses-ctx-retry", "second attempt")
-      expect(prompts[1].texts[0]).toContain(BRIDGED_CONTEXT_OPEN_TAG)
-      expect(prompts[1].texts[1]).toBe("second attempt")
+      expect(prompts[1].texts[0]).toBe("second attempt")
+      expect(prompts[1].texts[1]).toContain(BRIDGED_CONTEXT_OPEN_TAG)
 
       // Turn 3 after settled Turn 2 sends no duplicate context
       await send("ses-ctx-retry", "third attempt")
@@ -451,9 +482,90 @@ describe("Selective OpenCode Context Bridge (SessionBridgeManager integration)",
         tools: {},
       })
       await send("ses-ctx-resume", "resume changed")
-      expect(prompts[1].texts[0]).toContain(BRIDGED_CONTEXT_UPDATE_OPEN_TAG)
-      expect(prompts[1].texts[0]).toContain("Status B")
-      expect(prompts[1].texts[0]).not.toContain("Persisted AGENTS rule")
+      expect(prompts[1].texts[0]).toBe("resume changed")
+      expect(prompts[1].texts[1]).toContain(BRIDGED_CONTEXT_UPDATE_OPEN_TAG)
+      expect(prompts[1].texts[1]).toContain("Status B")
+      expect(prompts[1].texts[1]).not.toContain("Persisted AGENTS rule")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("session_info_update drops polluted bridged-context titles and accepts clean titles", async () => {
+    const updatedTitles: string[] = []
+    let onUpdateCb: ((sid: string, update: any) => void) | undefined
+    const ctx: any = {
+      storage: {
+        get: () => Effect.succeed(undefined),
+        set: () => Effect.void,
+        remove: () => Effect.void,
+      },
+      session: {
+        get: () =>
+          Effect.succeed({
+            title: "Fix macOS shortcut shell issue",
+            location: { directory: "/tmp/ctx-title-test" },
+          }),
+        update: ({ title }: { title: string }) =>
+          Effect.sync(() => void updatedTitles.push(title)),
+      },
+      permission: { assert: () => Effect.void },
+    }
+    const bridge = new SessionBridgeManager(ctx, "/tmp/ctx-title-test", undefined, {
+      readPreamble: () => undefined,
+      createProc: (opts) => {
+        onUpdateCb = opts.onUpdate
+        return {
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "acp-title-1" }),
+          resumeSession: async () => ({}),
+          setModel: async () => {},
+          setMode: async () => {},
+          setConfigOption: async () => {},
+          closeSession: async () => {},
+          notifyCancel: () => {},
+          cancel: async () => {},
+          prompt: async (sid: string) => {
+            onUpdateCb?.(sid, {
+              sessionUpdate: "session_info_update",
+              title: "Configure Notion context system and AGENTS.md",
+            })
+            await new Promise((r) => setTimeout(r, 10))
+            onUpdateCb?.(sid, {
+              sessionUpdate: "session_info_update",
+              title: "Fix macOS Shortcut Shell Error",
+            })
+            return { stopReason: "end_turn" }
+          },
+          dispose: async () => {},
+        } as any
+      },
+    })
+    try {
+      bridge.recordFallbackTitle("ses-title-guard", "Fix macOS shortcut shell issue")
+      bridge.updateContextSnapshot("ses-title-guard", {
+        systemText: "",
+        bridgedContext: extractBridgedContext(
+          makeSystemParts([
+            { key: "core/instructions", text: "# Notion context system\nAGENTS.md rules" },
+          ]),
+        ),
+        agent: "build",
+        tools: {},
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await drain(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Fix macOS shortcut shell issue" }] }],
+            headers: { "x-opencode-session-id": "ses-title-guard" },
+          } as any)
+        ).stream,
+      )
+      await new Promise((r) => setTimeout(r, 20))
+      expect(updatedTitles).toEqual(["Fix macOS Shortcut Shell Error"])
     } finally {
       await bridge.disposeAll()
     }

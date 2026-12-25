@@ -37,6 +37,7 @@ import {
   buildContextHashMap,
   formatDeltaBridgedContext,
   formatFullBridgedContext,
+  isBridgedContextPollutedTitle,
   type BridgedContextSnapshot,
 } from "./context-bridge.js"
 import { HistoryGc, defaultAgyDataDir } from "./history-gc.js"
@@ -506,6 +507,8 @@ interface BridgeSession {
   deliveredContextSessionId?: string
   /** Last delivered section key -> sha256 hash map on `deliveredContextSessionId`. */
   deliveredContextHashes?: Record<string, string>
+  /** Raw text of the user's first prompt on the current ACP session (for title pollution guard). */
+  firstUserPromptText?: string
   /**
    * Settles when the latest `proc.prompt()` so a follow-up turn can wait for a
    * cancelled prompt to settle server-side before sending a new prompt on
@@ -1439,6 +1442,7 @@ export class SessionBridgeManager {
         s.pendingPreambleSessionId = undefined
         s.deliveredContextSessionId = undefined
         s.deliveredContextHashes = undefined
+        s.firstUserPromptText = undefined
         s.settlingPrompt = undefined
         s.lastContextUsed = undefined
         this.untrackWarmedIdle(sessionID)
@@ -1576,6 +1580,7 @@ export class SessionBridgeManager {
         s.pendingPreambleSessionId = undefined
         s.deliveredContextSessionId = undefined
         s.deliveredContextHashes = undefined
+        s.firstUserPromptText = undefined
         s.settlingPrompt = undefined
         s.lastContextUsed = undefined
         this.untrackWarmedIdle(sessionID)
@@ -2700,6 +2705,12 @@ export class SessionBridgeManager {
     const kind = update.sessionUpdate
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
       const title = update.title.trim()
+      if (
+        s.deliveredContextSessionId === s.acpSessionId &&
+        isBridgedContextPollutedTitle(title, s.firstUserPromptText, s.contextSnapshot?.bridgedContext)
+      ) {
+        return
+      }
       if (s.lastTitleSent !== title && !s.titleUpdating) {
         // Replace only OpenCode's placeholder title, our own local fallback title, a legacy
         // broken fallback title, or an earlier ACP title — never a title the user set.
@@ -3475,9 +3486,20 @@ export class SessionBridgeManager {
           if (options.abortSignal?.aborted) return
           s.pendingFreshHandoff = undefined
           const prefixBlocks: AcpContentBlock[] = []
-          // Selective OpenCode context bridge (primary turns only): deliver full
-          // `<opencode_workspace_context>` once per ACP session and compact
-          // `<opencode_context_update>` deltas only when bridged sections change.
+          const suffixBlocks: AcpContentBlock[] = []
+          const rawUserText = promptBlocks
+            .filter((b): b is { type: "text"; text: string } => b.type === "text")
+            .map((b) => b.text)
+            .join("\n")
+            .trim()
+          if (reqKind === "primary" && !s.firstUserPromptText && rawUserText) {
+            s.firstUserPromptText = rawUserText
+          }
+          // Selective OpenCode context bridge (primary turns only): append full
+          // `<opencode_workspace_context>` AFTER the user's message once per ACP
+          // session (so `agy`'s auto-titler sees the user's real request first)
+          // and compact `<opencode_context_update>` deltas only when bridged
+          // sections change.
           const prevDeliveredContextSessionId = s.deliveredContextSessionId
           const prevDeliveredContextHashes = s.deliveredContextHashes
             ? { ...s.deliveredContextHashes }
@@ -3492,7 +3514,7 @@ export class SessionBridgeManager {
                 ? formatFullBridgedContext(bridgedSnapshot)
                 : formatDeltaBridgedContext(bridgedSnapshot, s.deliveredContextHashes ?? {})
               if (bridgedText !== undefined) {
-                prefixBlocks.push({ type: "text", text: bridgedText })
+                suffixBlocks.push({ type: "text", text: bridgedText })
                 nextContextHashes = buildContextHashMap(bridgedSnapshot)
                 s.deliveredContextSessionId = acpSessionId
                 s.deliveredContextHashes = nextContextHashes
@@ -3532,6 +3554,9 @@ export class SessionBridgeManager {
           }
           if (prefixBlocks.length > 0) {
             promptBlocks.unshift(...prefixBlocks)
+          }
+          if (suffixBlocks.length > 0) {
+            promptBlocks.push(...suffixBlocks)
           }
           const pending = proc.prompt(acpSessionId, promptBlocks)
           // Track the in-flight prompt so a follow-up turn waits for a
