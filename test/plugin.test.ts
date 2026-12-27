@@ -3246,7 +3246,7 @@ describe("Token/context window usage reporting", () => {
       }
     }
 
-    // Multi-step cumulative inputTokens clamped to active usage_update; sum invariant preserved.
+    // Multi-step cumulative inputTokens clamped to active usage_update; sum invariant AND cache hit ratio preserved.
     const clamped = await runUsageCase("clamp", [85_000], {
       inputTokens: 450_000,
       outputTokens: 3_000,
@@ -3255,8 +3255,52 @@ describe("Token/context window usage reporting", () => {
       thoughtTokens: 1_000,
       totalTokens: 453_000,
     })
-    expect(clamped?.inputTokens).toEqual({ total: 85_000, cacheRead: 85_000, cacheWrite: 0, noCache: 0 })
+    expect(clamped?.inputTokens).toEqual({ total: 85_000, cacheRead: 75_556, cacheWrite: 3_778, noCache: 5_666 })
     expect(clamped?.outputTokens).toEqual({ total: 3_000, text: 2_000, reasoning: 1_000 })
+
+    // Real agy acp exclusive inputTokens (uncached only) on single-step warm turn:
+    // preserves both true total window occupancy and ~99.5% KV cache hit rate (never crushes noCache to 0).
+    const singleWarm = await runUsageCase("agy-single-warm", [425_206], {
+      inputTokens: 2_284,
+      outputTokens: 45,
+      cachedReadTokens: 422_877,
+      thoughtTokens: 22,
+    })
+    expect(singleWarm?.inputTokens).toEqual({
+      total: 425_161,
+      noCache: 2_284,
+      cacheRead: 422_877,
+      cacheWrite: undefined,
+    })
+
+    // Real agy acp exclusive inputTokens on single-step cold miss: 0% cache hit.
+    const singleCold = await runUsageCase("agy-single-cold", [426_340], {
+      inputTokens: 426_340,
+      outputTokens: 1_631,
+      cachedReadTokens: 0,
+    })
+    expect(singleCold?.inputTokens).toEqual({
+      total: 426_340,
+      noCache: 426_340,
+      cacheRead: 0,
+      cacheWrite: undefined,
+    })
+
+    // Real agy acp exclusive inputTokens on multi-step mixed turn (1 cold miss + 2 warm hits = 66.38% hit rate):
+    // clamps window to activeContext (424,294) while preserving the exact ~66.38% KV cache hit ratio.
+    const multiMixed = await runUsageCase("agy-multi-mixed", [424_294], {
+      inputTokens: 424_927,
+      outputTokens: 2_255,
+      cachedReadTokens: 839_044,
+      thoughtTokens: 1_239,
+    })
+    expect(multiMixed?.inputTokens.total).toBe(424_294)
+    expect(multiMixed?.inputTokens.cacheRead).toBe(281_653)
+    expect(multiMixed?.inputTokens.noCache).toBe(142_641)
+    const hitRate =
+      (multiMixed?.inputTokens.cacheRead ?? 0) /
+      ((multiMixed?.inputTokens.noCache ?? 0) + (multiMixed?.inputTokens.cacheRead ?? 0))
+    expect(Math.abs(hitRate - 839_044 / (424_927 + 839_044))).toBeLessThan(0.001)
 
     // Derived input (total - output), trailing used:0, and latest positive update (growth & shrink).
     const cases: Array<readonly [string, readonly number[], Record<string, number> | undefined, number]> = [

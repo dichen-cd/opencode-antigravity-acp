@@ -673,7 +673,7 @@ function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
   return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants]))
 }
 
-function buildUsage(
+export function buildUsage(
   raw?: AcpPromptResult["usage"],
   activeContextUsed?: number,
 ): LanguageModelV3Usage {
@@ -696,30 +696,104 @@ function buildUsage(
     activeContextUsed > 0
       ? activeContextUsed
       : undefined
-  const promptInput = rawInput ?? derivedInputFromTotal
+
+  const cachedReadNum = rawCacheRead !== undefined ? Math.max(0, rawCacheRead) : undefined
+  const cachedWriteNum = rawCacheWrite !== undefined ? Math.max(0, rawCacheWrite) : undefined
+  const cachedTotal = (cachedReadNum ?? 0) + (cachedWriteNum ?? 0)
+
+  // `agy acp` reports `inputTokens` exclusive of `cachedReadTokens` / `cachedWriteTokens`
+  // (uncached tokens only), whereas some providers/fixtures report inclusive totals.
+  // Detect exclusive vs inclusive cleanly so both real `agy acp` turns and inclusive
+  // payloads produce accurate `noCache`, `cacheRead`, and `total` counts.
+  let isExclusiveInput = false
+  if (rawInput !== undefined && cachedTotal > 0) {
+    if (cachedTotal > rawInput) {
+      isExclusiveInput = true
+    } else if (rawTotal !== undefined && rawOutput !== undefined) {
+      const inclusiveDiff = Math.abs(rawTotal - (rawInput + rawOutput))
+      const exclusiveDiff = Math.abs(rawTotal - (rawInput + cachedTotal + rawOutput))
+      isExclusiveInput = exclusiveDiff < inclusiveDiff
+    } else if (
+      activeContext !== undefined &&
+      rawInput < activeContext &&
+      rawInput + cachedTotal >= activeContext
+    ) {
+      isExclusiveInput = true
+    } else {
+      isExclusiveInput = true
+    }
+  }
+
+  let turnInputTotal: number | undefined
+  let turnCacheRead: number | undefined = cachedReadNum
+  let turnCacheWrite: number | undefined = cachedWriteNum
+  let turnNoCache: number | undefined
+
+  if (rawInput !== undefined) {
+    if (isExclusiveInput) {
+      turnNoCache = Math.max(0, rawInput)
+      turnInputTotal = turnNoCache + cachedTotal
+    } else {
+      turnInputTotal = Math.max(0, rawInput)
+      turnCacheRead =
+        cachedReadNum !== undefined ? Math.min(cachedReadNum, turnInputTotal) : undefined
+      turnCacheWrite =
+        cachedWriteNum !== undefined
+          ? Math.min(cachedWriteNum, Math.max(0, turnInputTotal - (turnCacheRead ?? 0)))
+          : undefined
+      turnNoCache = Math.max(0, turnInputTotal - (turnCacheRead ?? 0) - (turnCacheWrite ?? 0))
+    }
+  } else if (derivedInputFromTotal !== undefined) {
+    turnInputTotal = derivedInputFromTotal
+    turnCacheRead =
+      cachedReadNum !== undefined ? Math.min(cachedReadNum, turnInputTotal) : undefined
+    turnCacheWrite =
+      cachedWriteNum !== undefined
+        ? Math.min(cachedWriteNum, Math.max(0, turnInputTotal - (turnCacheRead ?? 0)))
+        : undefined
+    turnNoCache = Math.max(0, turnInputTotal - (turnCacheRead ?? 0) - (turnCacheWrite ?? 0))
+  } else if (activeContext !== undefined) {
+    turnInputTotal = activeContext
+    turnCacheRead =
+      cachedReadNum !== undefined ? Math.min(cachedReadNum, turnInputTotal) : undefined
+    turnCacheWrite =
+      cachedWriteNum !== undefined
+        ? Math.min(cachedWriteNum, Math.max(0, turnInputTotal - (turnCacheRead ?? 0)))
+        : undefined
+    turnNoCache = Math.max(0, turnInputTotal - (turnCacheRead ?? 0) - (turnCacheWrite ?? 0))
+  }
+
   // `agy acp` returns turn-cumulative input tokens in `session/prompt` `usage`
   // (summing across every internal tool-call step), while `usage_update.used`
-  // tracks live single-request context window occupancy. Single-step turns
-  // report `used === 0` or `used >= promptInput` (often `input + output`);
-  // clamp `inputTotal` to `activeContext` only when `promptInput` exceeds it
-  // so multi-step turns reflect actual window occupancy.
-  const inputTotal =
-    promptInput !== undefined && activeContext !== undefined && promptInput > activeContext
-      ? activeContext
-      : (promptInput ?? activeContext)
-  const cacheRead =
-    rawCacheRead !== undefined && inputTotal !== undefined
-      ? Math.min(rawCacheRead, inputTotal)
-      : rawCacheRead
-  const cacheWrite =
-    rawCacheWrite !== undefined && inputTotal !== undefined
-      ? Math.min(rawCacheWrite, Math.max(0, inputTotal - (cacheRead ?? 0)))
-      : rawCacheWrite
+  // tracks live single-request context window occupancy. When `turnInputTotal`
+  // exceeds `activeContext`, clamp total to `activeContext` AND proportionally
+  // scale cacheRead/cacheWrite/noCache so both window occupancy and KV cache
+  // hit rate remain accurate.
+  let inputTotal = turnInputTotal
+  let cacheRead = turnCacheRead
+  let cacheWrite = turnCacheWrite
+  let noCache = turnNoCache
+
+  if (
+    turnInputTotal !== undefined &&
+    activeContext !== undefined &&
+    turnInputTotal > activeContext &&
+    turnInputTotal > 0
+  ) {
+    const scale = activeContext / turnInputTotal
+    inputTotal = activeContext
+    cacheRead =
+      turnCacheRead !== undefined
+        ? Math.min(activeContext, Math.round(turnCacheRead * scale))
+        : undefined
+    cacheWrite =
+      turnCacheWrite !== undefined
+        ? Math.min(Math.max(0, activeContext - (cacheRead ?? 0)), Math.round(turnCacheWrite * scale))
+        : undefined
+    noCache = Math.max(0, activeContext - (cacheRead ?? 0) - (cacheWrite ?? 0))
+  }
+
   const outputTotal = rawOutput
-  const noCache =
-    inputTotal !== undefined
-      ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
-      : undefined
   const text =
     outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined
   return {
