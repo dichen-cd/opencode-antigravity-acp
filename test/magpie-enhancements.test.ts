@@ -1084,19 +1084,74 @@ describe("oc MCP relay multimodal image & attachment passthrough", () => {
       ).stream
 
       const mcpResult = await pendingCall
-      expect(mcpResult).toEqual({
-        content: [
-          { type: "text", text: "Finder AX tree" },
-          { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
-        ],
-        isError: false,
+      expect(mcpResult.isError).toBe(false)
+      expect(mcpResult.content).toHaveLength(3)
+      expect(mcpResult.content[0]).toEqual({ type: "text", text: "Finder AX tree" })
+      expect(mcpResult.content[1]).toEqual({
+        type: "image",
+        data: TINY_PNG_B64,
+        mimeType: "image/png",
       })
+      expect(mcpResult.content[2].type).toBe("text")
+      const hintText = (mcpResult.content[2] as { type: "text"; text: string }).text
+      expect(hintText).toContain("saved at ")
+      expect(hintText).toContain("read_file")
+      const pathMatch = /saved at ([^\s]+?)\. If the inline/.exec(hintText)
+      expect(pathMatch).not.toBeNull()
+      expect(fs.existsSync(pathMatch![1])).toBe(true)
 
       settlePrompt({ stopReason: "end_turn" })
       const finalParts = await readStream(continuationStream)
       expect(finalParts.at(-1)?.finishReason?.unified).toBe("stop")
     } finally {
       await bridge.disposeAll()
+      cleanupSessionAttachments("img-bridge-s1")
+    }
+  })
+
+  test("extractToolResultsFromPrompt lifts trailing synthetic user file attachments after tool-result", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "acp-relay-trailing-"))
+    try {
+      const prompt: any = [
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "call-split-1",
+              toolName: "execute",
+              output: { type: "text", value: "App=Ghostty AX tree" },
+            },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "file",
+              data: `data:image/jpeg;base64,${JPEG_B64}`,
+              mediaType: "image/jpeg",
+            },
+          ],
+        },
+      ]
+
+      const extracted = extractToolResultsFromPrompt(prompt, new Set(["call-split-1"]), {
+        sessionID: "ses-split-test",
+        attachmentRootDir: tmpRoot,
+      })
+      const res = extracted.get("call-split-1")!
+      expect(res.content[0]).toEqual({ type: "text", text: "App=Ghostty AX tree" })
+      expect(res.content[1]).toEqual({
+        type: "image",
+        data: JPEG_B64,
+        mimeType: "image/jpeg",
+      })
+      expect(res.content[2].type).toBe("text")
+      expect((res.content[2] as { type: "text"; text: string }).text).toContain(".jpg")
+      expect((res.content[2] as { type: "text"; text: string }).text).toContain("read_file")
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
   })
 })

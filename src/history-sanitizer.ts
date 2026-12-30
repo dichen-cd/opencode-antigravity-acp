@@ -240,11 +240,61 @@ export function extractToolResultsFromPrompt(
   for (let i = prompt.length - 1; i >= 0; i--) {
     const msg = prompt[i]
     if (msg.role !== "tool" && msg.role !== "assistant") continue
+    const matchedAtThisMessage: string[] = []
     for (const part of msg.content) {
       if (part.type !== "tool-result") continue
       if (!expectedCallIds.has(part.toolCallId) || results.has(part.toolCallId)) continue
       results.set(part.toolCallId, formatToolResultOutput(part.output, opts))
+      matchedAtThisMessage.push(part.toolCallId)
     }
+
+    // Some OpenCode / AI SDK adapters split tool-result image/file attachments into a
+    // synthetic trailing `role: "user"` message immediately following `role: "tool"`.
+    // When a single matched tool call here has no image blocks yet and the next message
+    // is a trailing user message carrying `file` parts, attach those files to the tool result.
+    if (
+      msg.role === "tool" &&
+      matchedAtThisMessage.length === 1 &&
+      i + 1 === prompt.length - 1 &&
+      prompt[i + 1]?.role === "user"
+    ) {
+      const trailing = prompt[i + 1]
+      const fileParts = (trailing.content as readonly any[]).filter(
+        (p) => p && typeof p === "object" && p.type === "file",
+      )
+      if (fileParts.length > 0) {
+        const callId = matchedAtThisMessage[0]
+        const existing = results.get(callId)!
+        const hasImageAlready = existing.content.some((b) => b.type === "image")
+        if (!hasImageAlready) {
+          const syntheticOutput: any = {
+            type: "content",
+            value: fileParts.map((p) => {
+              const b64 = fileDataToBase64(p.data)
+              return b64
+                ? {
+                    type: "file-data",
+                    data: b64,
+                    mediaType: String(p.mediaType ?? "application/octet-stream"),
+                    ...(p.filename ? { filename: String(p.filename) } : {}),
+                  }
+                : {
+                    type: "file-url",
+                    url: String(p.data ?? ""),
+                    mediaType: String(p.mediaType ?? ""),
+                  }
+            }),
+          }
+          const extra = formatToolResultOutput(syntheticOutput, opts)
+          results.set(callId, {
+            content: mergeMcpContentBlocks([...existing.content, ...extra.content]),
+            text: [existing.text, extra.text].filter(Boolean).join("\n"),
+            isError: existing.isError,
+          })
+        }
+      }
+    }
+
     if (results.size >= expectedCallIds.size) break
   }
   return results
@@ -337,15 +387,6 @@ function formatToolResultOutput(
         if (!b64) return false
 
         const bytes = decodedBase64ByteLength(b64)
-        if (usedImageBytes + bytes <= maxImageBytes) {
-          usedImageBytes += bytes
-          blocks.push({ type: "image", data: b64, mimeType: mime })
-          textSummaryParts.push(`[Image ${mime}${filename ? `: ${filename}` : ""}]`)
-          return true
-        }
-
-        const mb = (bytes / (1024 * 1024)).toFixed(1)
-        const capMb = Math.round(maxImageBytes / (1024 * 1024))
         const stagedPath = opts?.sessionID
           ? stageMediaAttachment({
               sessionID: opts.sessionID,
@@ -356,6 +397,23 @@ function formatToolResultOutput(
               base64FromData: (d) => (typeof d === "string" ? toolResultDataToBase64(d) : undefined),
             })
           : undefined
+
+        if (usedImageBytes + bytes <= maxImageBytes) {
+          usedImageBytes += bytes
+          blocks.push({ type: "image", data: b64, mimeType: mime })
+          if (stagedPath) {
+            const kb = Math.max(1, Math.round(bytes / 1024))
+            const note = `[Tool image (${mime}${filename ? `, ${filename}` : ""}, ${kb} KiB) saved at ${stagedPath}. If the inline MCP image is not visible, call read_file on this path to inspect it visually.]`
+            blocks.push({ type: "text", text: note })
+            textSummaryParts.push(note)
+          } else {
+            textSummaryParts.push(`[Image ${mime}${filename ? `: ${filename}` : ""}]`)
+          }
+          return true
+        }
+
+        const mb = (bytes / (1024 * 1024)).toFixed(1)
+        const capMb = Math.round(maxImageBytes / (1024 * 1024))
         const note = stagedPath
           ? `[Tool image omitted: ${filename ?? mime} (${mime}, ${mb} MiB exceeds ${capMb} MiB tool image budget); saved at ${stagedPath}. Use your read_file tool to inspect it.]`
           : `[Tool image omitted: ${filename ?? mime} (${mime}, ${mb} MiB exceeds ${capMb} MiB tool image budget)]`
@@ -428,6 +486,22 @@ function formatToolResultOutput(
           blocks.push({ type: "text", text: note })
           textSummaryParts.push(note)
           continue
+        }
+        // Fallback for custom OpenCode `file` content items (`{ type: "file", uri, mime, name? }`)
+        if ((c as any).type === "file" && typeof (c as any).uri === "string") {
+          const uri = String((c as any).uri)
+          const mime =
+            (typeof (c as any).mime === "string" && (c as any).mime) ||
+            (typeof (c as any).mediaType === "string" && (c as any).mediaType) ||
+            extractDataUriMimeType(uri) ||
+            ""
+          const fname =
+            typeof (c as any).name === "string"
+              ? (c as any).name
+              : typeof (c as any).filename === "string"
+                ? (c as any).filename
+                : undefined
+          if (mime && pushImageOrFallback(uri, mime, fname)) continue
         }
         blocks.push({ type: "text", text: "[Attachment]" })
         textSummaryParts.push("[Attachment]")
