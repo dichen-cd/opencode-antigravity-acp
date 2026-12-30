@@ -14,8 +14,9 @@ import { DEFAULT_HISTORY_TTL_MS, HistoryGc, resolveHistoryTtlMs } from "../src/h
 import {
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
+  extractToolResultsFromPrompt,
 } from "../src/history-sanitizer.js"
-import { normalizeMcpInputSchema } from "../src/mcp-relay.js"
+import { McpRelayServer, normalizeMcpInputSchema } from "../src/mcp-relay.js"
 import { isRe2SafePattern, translateEcmaUnicodeToRe2 } from "../src/mcp-schema.js"
 import {
   BUILD_MODE_HINT,
@@ -826,6 +827,276 @@ describe("OpenCode Plan/Build mode synchronization", () => {
       expect(BUILD_MODE_HINT.endsWith("\n\n")).toBe(true)
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("oc MCP relay multimodal image & attachment passthrough", () => {
+  const TINY_PNG_B64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+  const JPEG_B64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRof"
+
+  test("preserves image-data, image file-data (incl. /9j/ JPEG), and data-URI image-url as MCP image blocks", () => {
+    const prompt: any = [
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call-img-1",
+            toolName: "execute",
+            output: {
+              type: "content",
+              value: [
+                { type: "text", text: "AX tree line 1" },
+                { type: "text", text: "AX tree line 2" },
+                { type: "image-data", data: TINY_PNG_B64, mediaType: "IMAGE/PNG; charset=binary" },
+                { type: "file-data", data: JPEG_B64, mediaType: "image/jpeg", filename: "shot.jpg" },
+                { type: "image-url", url: `data:image/webp;base64,${TINY_PNG_B64}` },
+                { type: "image-url", url: "https://example.com/remote.png" },
+              ],
+            },
+          },
+        ],
+      },
+    ]
+
+    const extracted = extractToolResultsFromPrompt(prompt, new Set(["call-img-1"]))
+    const res = extracted.get("call-img-1")
+    expect(res).toBeDefined()
+    expect(res!.isError).toBe(false)
+    expect(res!.content).toEqual([
+      { type: "text", text: "AX tree line 1\nAX tree line 2" },
+      { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+      { type: "image", data: JPEG_B64, mimeType: "image/jpeg" },
+      { type: "image", data: TINY_PNG_B64, mimeType: "image/webp" },
+      { type: "text", text: "[Attachment URL: https://example.com/remote.png]" },
+    ])
+    // Plain-text summary must not dump raw base64
+    expect(res!.text).toContain("AX tree line 1")
+    expect(res!.text).toContain("[Image image/png]")
+    expect(res!.text).toContain("[Image image/jpeg: shot.jpg]")
+    expect(res!.text).not.toContain(TINY_PNG_B64)
+  })
+
+  test("rejects filesystem paths / invalid base64 in image-data and enforces image budget with disk staging", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "acp-relay-img-"))
+    try {
+      const prompt: any = [
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "call-edge",
+              toolName: "execute",
+              output: {
+                type: "content",
+                value: [
+                  { type: "image-data", data: "/tmp/not-base64.png", mediaType: "image/png" },
+                  { type: "image-data", data: TINY_PNG_B64, mediaType: "image/png" },
+                  {
+                    type: "file-data",
+                    data: Buffer.from("hello tool text").toString("base64"),
+                    mediaType: "text/plain",
+                    filename: "log.txt",
+                  },
+                  {
+                    type: "file-data",
+                    data: Buffer.from("%PDF-1.4\n%fake\n").toString("base64"),
+                    mediaType: "application/pdf",
+                    filename: "report.pdf",
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ]
+
+      // Tiny budget (10 bytes) forces TINY_PNG_B64 (~67 bytes) to stage to disk
+      const extracted = extractToolResultsFromPrompt(prompt, new Set(["call-edge"]), {
+        sessionID: "ses-img-test",
+        attachmentRootDir: tmpRoot,
+        maxImageBytes: 10,
+      })
+      const res = extracted.get("call-edge")!
+      expect(res.content).toHaveLength(1)
+      expect(res.content[0].type).toBe("text")
+      const combined = (res.content[0] as { type: "text"; text: string }).text
+      expect(combined).toContain("[Attachment image/png]")
+      expect(combined).toContain("exceeds")
+      expect(combined).toContain(".png")
+      expect(combined).toContain("hello tool text")
+      expect(combined).toContain("[Attached PDF: report.pdf (application/pdf) saved at ")
+      expect(combined).toContain(".pdf")
+
+      // Verify staged files actually exist on disk and clean up properly
+      const sessionDir = path.join(tmpRoot, "ses-img-test")
+      const files = fs.readdirSync(sessionDir)
+      expect(files.some((f) => f.endsWith(".png"))).toBe(true)
+      expect(files.some((f) => f.endsWith(".pdf"))).toBe(true)
+      cleanupSessionAttachments("ses-img-test", tmpRoot)
+      expect(fs.existsSync(sessionDir)).toBe(false)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test("McpRelayServer returns MCP image content blocks verbatim from callTool", async () => {
+    const relay = new McpRelayServer({
+      getTools: () => [
+        {
+          name: "execute",
+          description: "Run JS",
+          inputSchema: { type: "object", properties: { code: { type: "string" } } },
+        },
+      ],
+      callTool: async () => ({
+        content: [
+          { type: "text", text: "Captured window" },
+          { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+        ],
+      }),
+    })
+    try {
+      await relay.start()
+      const resp = await fetch(relay.urlForSession("img-s1"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${relay.token}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 42,
+          method: "tools/call",
+          params: { name: "execute", arguments: { code: "return 1" } },
+        }),
+      })
+      expect(resp.status).toBe(200)
+      const json = (await resp.json()) as any
+      expect(json.result).toEqual({
+        content: [
+          { type: "text", text: "Captured window" },
+          { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+        ],
+      })
+    } finally {
+      await relay.stop()
+    }
+  })
+
+  test("SessionBridgeManager relays multimodal image tool-results back to pending oc MCP calls", async () => {
+    let settlePrompt!: (v: any) => void
+    const promptDone = new Promise<any>((resolve) => {
+      settlePrompt = resolve
+    })
+    const mockCtx: any = {
+      session: {
+        get: () => Effect.succeed({ id: "img-bridge-s1", title: "Test", directory: "/tmp" }),
+        update: () => Effect.succeed(undefined),
+        messages: () => Effect.succeed([]),
+      },
+      storage: {
+        get: () => Effect.succeed(undefined),
+        set: () => Effect.succeed(undefined),
+      },
+      permission: {
+        assert: () => Effect.succeed(undefined),
+      },
+      toast: () => Effect.succeed(undefined),
+      log: {
+        debug: () => Effect.succeed(undefined),
+        info: () => Effect.succeed(undefined),
+        warn: () => Effect.succeed(undefined),
+        error: () => Effect.succeed(undefined),
+      },
+    }
+    const bridge = new SessionBridgeManager(mockCtx, "/tmp/acp-img-test", undefined, {
+      createProc: () =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "acp-img-1" }),
+          setModel: async () => {},
+          setMode: async () => {},
+          notifyCancel: () => {},
+          dispose: async () => {},
+          prompt: () => promptDone,
+        }) as any,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const headers = { "x-opencode-session-id": "img-bridge-s1" }
+    const user = { role: "user", content: [{ type: "text", text: "Screenshot Finder" }] }
+
+    const readStream = async (stream: ReadableStream<any>) => {
+      const reader = stream.getReader()
+      const parts: any[] = []
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        parts.push(value)
+      }
+      return parts
+    }
+
+    try {
+      const firstStream = (await lm.doStream({ prompt: [user], headers } as any)).stream
+      const session = (bridge as any).sessions.get("img-bridge-s1")
+      const turn = session.activeTurn
+      const pendingCall = (bridge as any).handleIncomingMcpCall(
+        "img-bridge-s1",
+        "execute",
+        { code: "return await tools['open-computer-use'].get_app_state({ app: 'Finder' })" },
+        new AbortController().signal,
+      )
+      ;(bridge as any).tryFlushToolCalls(session, turn)
+      const firstParts = await readStream(firstStream)
+      const call = firstParts.find((p) => p.type === "tool-call")
+      expect(call).toBeDefined()
+
+      const continuationStream = (
+        await lm.doStream({
+          prompt: [
+            user,
+            {
+              role: "tool",
+              content: [
+                {
+                  type: "tool-result",
+                  toolCallId: call.toolCallId,
+                  toolName: "execute",
+                  output: {
+                    type: "content",
+                    value: [
+                      { type: "text", text: "Finder AX tree" },
+                      { type: "image-data", data: TINY_PNG_B64, mediaType: "image/png" },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+          headers,
+        } as any)
+      ).stream
+
+      const mcpResult = await pendingCall
+      expect(mcpResult).toEqual({
+        content: [
+          { type: "text", text: "Finder AX tree" },
+          { type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+        ],
+        isError: false,
+      })
+
+      settlePrompt({ stopReason: "end_turn" })
+      const finalParts = await readStream(continuationStream)
+      expect(finalParts.at(-1)?.finishReason?.unified).toBe("stop")
+    } finally {
+      await bridge.disposeAll()
     }
   })
 })

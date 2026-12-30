@@ -2536,7 +2536,11 @@ export class SessionBridgeManager {
       this.scheduleFlushToolCalls(s, turn)
     })
     if (result.isError) return undefined
-    const parsed = parseQuestionToolAnswers(result.content.map((c) => c.text).join("\n"), questions)
+    const text = result.content
+      .filter((c): c is { readonly type: "text"; readonly text: string } => c.type === "text")
+      .map((c) => c.text)
+      .join("\n")
+    const parsed = parseQuestionToolAnswers(text, questions)
     if (!parsed) this.diag(s, "question bridge: could not parse OpenCode answers")
     return parsed
   }
@@ -3229,6 +3233,7 @@ export class SessionBridgeManager {
           const matchedResults = extractToolResultsFromPrompt(
             options.prompt,
             existingTurn.dispatchedCallIds,
+            { sessionID: s.sessionID },
           )
           if (matchedResults.size > 0) {
             const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
@@ -3249,11 +3254,12 @@ export class SessionBridgeManager {
                   } catch {}
                   pending.abortCleanup = undefined
                   const res = matchedResults.get(callId) ?? {
+                    content: [{ type: "text" as const, text: "Tool result missing for " + callId }],
                     text: "Tool result missing for " + callId,
                     isError: true,
                   }
                   pending.resolve({
-                    content: [{ type: "text", text: res.text }],
+                    content: res.content,
                     isError: res.isError,
                   })
                 } else {

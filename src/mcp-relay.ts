@@ -9,8 +9,12 @@ export interface McpToolDescriptor {
   readonly inputSchema: Record<string, any>
 }
 
+export type McpToolContentBlock =
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "image"; readonly data: string; readonly mimeType: string }
+
 export interface McpCallToolResult {
-  readonly content: ReadonlyArray<{ readonly type: "text"; readonly text: string }>
+  readonly content: ReadonlyArray<McpToolContentBlock>
   readonly isError?: boolean
 }
 

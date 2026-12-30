@@ -3,6 +3,7 @@ import type {
   LanguageModelV3ToolResultOutput,
 } from "@ai-sdk/provider"
 import type { AcpContentBlock } from "./acp-client.js"
+import type { McpToolContentBlock } from "./mcp-relay.js"
 import {
   MAX_PROMPT_IMAGE_BYTES,
   decodedBase64ByteLength,
@@ -224,60 +225,224 @@ function mergeAdjacentTextParts(parts: any[]): any[] {
   return out
 }
 
+export interface ExtractedToolResult {
+  readonly content: ReadonlyArray<McpToolContentBlock>
+  readonly text: string
+  readonly isError: boolean
+}
+
 export function extractToolResultsFromPrompt(
   prompt: LanguageModelV3Prompt,
   expectedCallIds: ReadonlySet<string>,
-): Map<string, { text: string; isError: boolean }> {
-  const results = new Map<string, { text: string; isError: boolean }>()
+  opts?: PromptAttachmentOptions,
+): Map<string, ExtractedToolResult> {
+  const results = new Map<string, ExtractedToolResult>()
   for (let i = prompt.length - 1; i >= 0; i--) {
     const msg = prompt[i]
     if (msg.role !== "tool" && msg.role !== "assistant") continue
     for (const part of msg.content) {
       if (part.type !== "tool-result") continue
       if (!expectedCallIds.has(part.toolCallId) || results.has(part.toolCallId)) continue
-      results.set(part.toolCallId, formatToolResultOutput(part.output))
+      results.set(part.toolCallId, formatToolResultOutput(part.output, opts))
     }
     if (results.size >= expectedCallIds.size) break
   }
   return results
 }
 
-function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
-  text: string
-  isError: boolean
-} {
+function mergeMcpContentBlocks(blocks: readonly McpToolContentBlock[]): McpToolContentBlock[] {
+  const out: McpToolContentBlock[] = []
+  for (const block of blocks) {
+    const prev = out[out.length - 1]
+    if (block.type === "text" && prev?.type === "text") {
+      out[out.length - 1] = { type: "text", text: `${prev.text}\n${block.text}` }
+    } else {
+      out.push(block)
+    }
+  }
+  return out.length > 0 ? out : [{ type: "text", text: "" }]
+}
+
+function toolResultDataToBase64(data: string): string | undefined {
+  if (typeof data !== "string" || data.length === 0) return undefined
+  if (data.startsWith("data:")) {
+    return fileDataToBase64(data)
+  }
+  if (data.length < 4 || data.length % 4 !== 0) return undefined
+  if (/\s/.test(data)) return undefined
+  if (data.includes("://")) return undefined
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(data)) return undefined
+  if (data.includes("\\")) return undefined
+  for (const prefix of KNOWN_PATH_PREFIXES) {
+    if (data.startsWith(prefix)) return undefined
+  }
+  if (data.startsWith("/") && !data.startsWith("/9j/")) {
+    const rest = data.slice(1)
+    if (rest.includes("/")) {
+      const segments = data.split("/").filter(Boolean)
+      if (
+        segments.length >= 2 &&
+        segments.every((seg) => /^[A-Za-z0-9_.\-]+$/.test(seg)) &&
+        !/[+=]/.test(data)
+      ) {
+        return undefined
+      }
+    }
+  }
+  return /^[A-Za-z0-9+/]*={0,2}$/.test(data) ? data : undefined
+}
+
+function extractDataUriMimeType(uri: string): string | undefined {
+  const match = /^data:([^;,]+);base64,/i.exec(uri)
+  return match ? normalizeMimeType(match[1]) : undefined
+}
+
+function formatToolResultOutput(
+  output: LanguageModelV3ToolResultOutput,
+  opts?: PromptAttachmentOptions,
+): ExtractedToolResult {
   switch (output.type) {
     case "text":
-      return { text: output.value, isError: false }
-    case "json":
-      return { text: JSON.stringify(output.value), isError: false }
-    case "error-text":
-      return { text: output.value, isError: true }
-    case "error-json":
-      return { text: JSON.stringify(output.value), isError: true }
-    case "execution-denied":
-      return {
-        text: output.reason ? `Tool execution denied: ${output.reason}` : "Tool execution denied",
-        isError: true,
-      }
-    case "content": {
-      const text = output.value
-        .map((c) => {
-          if (c.type === "text") return c.text
-          if (c.type === "file-data" || c.type === "image-data") {
-            const fname = "filename" in c ? c.filename : undefined
-            return `[Attachment ${c.mediaType}${fname ? `: ${fname}` : ""}]`
-          }
-          if (c.type === "file-url" || c.type === "image-url") {
-            return `[Attachment URL: ${c.url}]`
-          }
-          return "[Attachment]"
-        })
-        .join("\n")
-      return { text, isError: false }
+      return { content: [{ type: "text", text: output.value }], text: output.value, isError: false }
+    case "json": {
+      const text = JSON.stringify(output.value)
+      return { content: [{ type: "text", text }], text, isError: false }
     }
-    default:
-      return { text: stringifyCompact(output), isError: false }
+    case "error-text":
+      return { content: [{ type: "text", text: output.value }], text: output.value, isError: true }
+    case "error-json": {
+      const text = JSON.stringify(output.value)
+      return { content: [{ type: "text", text }], text, isError: true }
+    }
+    case "execution-denied": {
+      const text = output.reason
+        ? `Tool execution denied: ${output.reason}`
+        : "Tool execution denied"
+      return { content: [{ type: "text", text }], text, isError: true }
+    }
+    case "content": {
+      const maxImageBytes = opts?.maxImageBytes ?? MAX_PROMPT_IMAGE_BYTES
+      let usedImageBytes = 0
+      const blocks: McpToolContentBlock[] = []
+      const textSummaryParts: string[] = []
+
+      const pushImageOrFallback = (
+        rawData: string,
+        rawMediaType: string,
+        filename?: string,
+      ): boolean => {
+        const mime = normalizeMimeType(rawMediaType)
+        if (!mime.startsWith("image/")) return false
+        const b64 = toolResultDataToBase64(rawData)
+        if (!b64) return false
+
+        const bytes = decodedBase64ByteLength(b64)
+        if (usedImageBytes + bytes <= maxImageBytes) {
+          usedImageBytes += bytes
+          blocks.push({ type: "image", data: b64, mimeType: mime })
+          textSummaryParts.push(`[Image ${mime}${filename ? `: ${filename}` : ""}]`)
+          return true
+        }
+
+        const mb = (bytes / (1024 * 1024)).toFixed(1)
+        const capMb = Math.round(maxImageBytes / (1024 * 1024))
+        const stagedPath = opts?.sessionID
+          ? stageMediaAttachment({
+              sessionID: opts.sessionID,
+              data: b64,
+              mediaType: mime,
+              filename,
+              rootDir: opts.attachmentRootDir,
+              base64FromData: (d) => (typeof d === "string" ? toolResultDataToBase64(d) : undefined),
+            })
+          : undefined
+        const note = stagedPath
+          ? `[Tool image omitted: ${filename ?? mime} (${mime}, ${mb} MiB exceeds ${capMb} MiB tool image budget); saved at ${stagedPath}. Use your read_file tool to inspect it.]`
+          : `[Tool image omitted: ${filename ?? mime} (${mime}, ${mb} MiB exceeds ${capMb} MiB tool image budget)]`
+        blocks.push({ type: "text", text: note })
+        textSummaryParts.push(note)
+        return true
+      }
+
+      for (const c of output.value) {
+        if (c.type === "text") {
+          blocks.push({ type: "text", text: c.text })
+          textSummaryParts.push(c.text)
+          continue
+        }
+        if (c.type === "image-data") {
+          if (pushImageOrFallback(c.data, c.mediaType)) continue
+          const note = `[Attachment ${c.mediaType}]`
+          blocks.push({ type: "text", text: note })
+          textSummaryParts.push(note)
+          continue
+        }
+        if (c.type === "file-data") {
+          const fname = "filename" in c ? c.filename : undefined
+          const mime = normalizeMimeType(c.mediaType)
+          if (mime.startsWith("image/") && pushImageOrFallback(c.data, c.mediaType, fname)) {
+            continue
+          }
+          if (isTextMimeType(mime)) {
+            const decoded = decodeTextAttachment(c.data, (d) =>
+              typeof d === "string" ? toolResultDataToBase64(d) : undefined,
+            )
+            if (decoded !== undefined) {
+              const note = `[Attachment ${fname ?? c.mediaType} (${c.mediaType})]\n${decoded}\n[End of attachment]`
+              blocks.push({ type: "text", text: note })
+              textSummaryParts.push(note)
+              continue
+            }
+          }
+          if (isMultimodalMediaMimeType(mime) && opts?.sessionID) {
+            const stagedPath = stageMediaAttachment({
+              sessionID: opts.sessionID,
+              data: c.data,
+              mediaType: c.mediaType,
+              filename: fname,
+              rootDir: opts.attachmentRootDir,
+              base64FromData: (d) => (typeof d === "string" ? toolResultDataToBase64(d) : undefined),
+            })
+            if (stagedPath) {
+              const kind =
+                mime === "application/pdf" ? "PDF" : mime.startsWith("audio/") ? "audio" : "video"
+              const note = `[Attached ${kind}: ${fname ?? "file"} (${c.mediaType}) saved at ${stagedPath}. Use your read_file tool to inspect it.]`
+              blocks.push({ type: "text", text: note })
+              textSummaryParts.push(note)
+              continue
+            }
+          }
+          const note = `[Attachment ${c.mediaType}${fname ? `: ${fname}` : ""}]`
+          blocks.push({ type: "text", text: note })
+          textSummaryParts.push(note)
+          continue
+        }
+        if (c.type === "image-url" || c.type === "file-url") {
+          if (typeof c.url === "string" && c.url.startsWith("data:")) {
+            const uriMime =
+              extractDataUriMimeType(c.url) ??
+              ("mediaType" in c && typeof c.mediaType === "string" ? c.mediaType : "")
+            if (uriMime && pushImageOrFallback(c.url, uriMime)) continue
+          }
+          const note = `[Attachment URL: ${c.url}]`
+          blocks.push({ type: "text", text: note })
+          textSummaryParts.push(note)
+          continue
+        }
+        blocks.push({ type: "text", text: "[Attachment]" })
+        textSummaryParts.push("[Attachment]")
+      }
+
+      return {
+        content: mergeMcpContentBlocks(blocks),
+        text: textSummaryParts.join("\n"),
+        isError: false,
+      }
+    }
+    default: {
+      const text = stringifyCompact(output)
+      return { content: [{ type: "text", text }], text, isError: false }
+    }
   }
 }
 

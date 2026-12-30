@@ -21,6 +21,11 @@ const TEXT_MIME_RE =
 const MULTIMODAL_MEDIA_RE = /^(?:application\/pdf|audio\/[\w.+-]+|video\/[\w.+-]+)$/i
 
 const MIME_TO_EXT: Readonly<Record<string, string>> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
   "application/pdf": ".pdf",
   "audio/mpeg": ".mp3",
   "audio/mp3": ".mp3",
